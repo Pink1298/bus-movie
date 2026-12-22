@@ -1,21 +1,26 @@
 package com.busmovie.app.ui.player
 
 import android.annotation.SuppressLint
+import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.Color
 import android.net.Uri
+import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.view.View
 import android.view.ViewGroup
+import android.webkit.CookieManager
 import android.webkit.JsResult
 import android.webkit.RenderProcessGoneDetail
 import android.webkit.WebChromeClient
 import android.webkit.WebResourceError
 import android.webkit.WebResourceRequest
+import android.webkit.WebResourceResponse
 import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
+import androidx.annotation.RequiresApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
@@ -35,9 +40,36 @@ import androidx.compose.ui.viewinterop.AndroidView
 import com.busmovie.app.ui.theme.BusMovieColors
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
+import org.json.JSONArray
 import org.json.JSONObject
 import org.json.JSONTokener
+import java.io.ByteArrayInputStream
 import java.lang.ref.WeakReference
+
+data class EmbedQualityLevel(
+    val index: Int,
+    val label: String,
+    val height: Int
+)
+
+internal fun parseEmbedQualityLevels(arr: JSONArray?): List<EmbedQualityLevel> {
+    if (arr == null || arr.length() == 0) return emptyList()
+    val result = ArrayList<EmbedQualityLevel>(arr.length())
+    for (i in 0 until arr.length()) {
+        val item = arr.optJSONObject(i) ?: continue
+        val idx = item.optInt("index", i)
+        val rawLabel = item.optString("label", "").trim()
+        val height = item.optInt("height", 0).coerceAtLeast(0)
+        val displayLabel = when {
+            rawLabel.isNotEmpty() -> rawLabel
+            height > 0 -> "${height}p"
+            idx == 0 -> "Tự động"
+            else -> "Mức $idx"
+        }
+        result += EmbedQualityLevel(index = idx, label = displayLabel, height = height)
+    }
+    return result
+}
 
 data class EmbedPlayerState(
     val isPlaying: Boolean = false,
@@ -48,10 +80,41 @@ data class EmbedPlayerState(
     val videoHeight: Int = 0,
     val canSkipAd: Boolean = false,
     val adSkipLabel: String? = null,
-    val embedIntroButtonVisible: Boolean = false
+    val embedIntroButtonVisible: Boolean = false,
+    val isBuffering: Boolean = false,
+    val bufferedAheadMs: Long = 0L,
+    val qualityLevels: List<EmbedQualityLevel> = emptyList(),
+    val currentQualityIndex: Int = 0
 )
 
 object EmbedUrlPolicy {
+    private val blockedAdTrackerHosts = listOf(
+        "doubleclick.net",
+        "googlesyndication.com",
+        "googleadservices.com",
+        "google-analytics.com",
+        "googletagmanager.com",
+        "connect.facebook.net",
+        "popads.net",
+        "popcash.net",
+        "exoclick.com",
+        "histats.com",
+        "mgid.com",
+        "propellerads.com"
+    )
+
+    fun isBlockedTrackerOrAdHost(url: String): Boolean {
+        val trimmed = url.trim()
+        if (trimmed.isEmpty()) return false
+        val lower = trimmed.lowercase()
+        if (!lower.startsWith("https://") && !lower.startsWith("http://")) {
+            return false
+        }
+        val host = extractHost(trimmed) ?: return false
+        return blockedAdTrackerHosts.any { blocked ->
+            host == blocked || host.endsWith(".$blocked")
+        }
+    }
     fun isAllowedNavigation(targetUrl: String, initialEmbedUrl: String): Boolean {
         val trimmed = targetUrl.trim()
         if (trimmed.isEmpty()) return false
@@ -89,6 +152,8 @@ object EmbedUrlPolicy {
 class EmbedWebController {
     private val mainHandler = Handler(Looper.getMainLooper())
     private var webViewRef: WeakReference<WebView>? = null
+    private var latestQualityCapHeight: Int? = null
+    private var latestPlaybackSpeed: Float = 1.0f
 
     internal fun attach(webView: WebView) {
         webViewRef = WeakReference(webView)
@@ -97,6 +162,8 @@ class EmbedWebController {
     internal fun detach(webView: WebView) {
         if (webViewRef?.get() === webView) {
             webViewRef = null
+            latestQualityCapHeight = null
+            latestPlaybackSpeed = 1.0f
         }
     }
 
@@ -230,6 +297,10 @@ class EmbedWebController {
 
     fun tryAutoStart(resumeSeconds: Double) {
         val safeResume = resumeSeconds.coerceAtLeast(0.0)
+        latestQualityCapHeight?.let { setQualityCap(it) }
+        if (latestPlaybackSpeed != 1.0f) {
+            setPlaybackSpeed(latestPlaybackSpeed)
+        }
         evalJs(
             """
             (function(){
@@ -362,17 +433,138 @@ class EmbedWebController {
         )
     }
 
+    fun setQualityCap(maxHeight: Int) {
+        val safeMax = maxHeight.coerceAtLeast(0)
+        latestQualityCapHeight = safeMax
+        evalJs(
+            """
+            (function(){
+              var cap = $safeMax;
+              window.__bmTargetMaxHeight = cap;
+              if (window.__bmManualQualityPinned) return;
+              try {
+                if (typeof jwplayer === 'function') {
+                  var jw = jwplayer();
+                  if (jw && typeof jw.getQualityLevels === 'function' && typeof jw.setCurrentQuality === 'function') {
+                    var levels = jw.getQualityLevels() || [];
+                    if (levels.length <= 1) return;
+                    if (cap <= 0) { jw.setCurrentQuality(0); return; }
+                    var bestIdx = -1, bestH = -1, lowIdx = -1, lowH = 999999;
+                    for (var i = 0; i < levels.length; i++) {
+                      var lv = levels[i] || {};
+                      var h = Number(lv.height) || 0;
+                      if (h <= 0 && lv.label) {
+                        var m = String(lv.label).match(/(\d{3,4})\s*p/i);
+                        h = m ? Number(m[1]) : 0;
+                      }
+                      if (h <= 0) continue;
+                      if (h < lowH) { lowH = h; lowIdx = i; }
+                      if (h <= cap && h > bestH) { bestH = h; bestIdx = i; }
+                    }
+                    var chosen = bestIdx >= 0 ? bestIdx : lowIdx;
+                    if (chosen >= 0) jw.setCurrentQuality(chosen);
+                  }
+                }
+              } catch(e){}
+            })();
+            """.trimIndent()
+        )
+    }
+
+    fun setPlaybackSpeed(speed: Float) {
+        val safeSpeed = speed.coerceIn(0.25f, 4.0f)
+        latestPlaybackSpeed = safeSpeed
+        evalJs(
+            """
+            (function(){
+              var s = $safeSpeed;
+              window.__bmPlaybackSpeed = s;
+              var v = document.querySelector('video');
+              if (v) { try { v.playbackRate = s; } catch(e){} }
+              try {
+                if (typeof jwplayer === 'function') {
+                  var jw = jwplayer();
+                  if (jw && typeof jw.setPlaybackRate === 'function') { jw.setPlaybackRate(s); }
+                }
+              } catch(e){}
+            })();
+            """.trimIndent()
+        )
+    }
+
+    fun selectQuality(index: Int) {
+        val safeIdx = index.coerceAtLeast(0)
+        evalJs(
+            """
+            (function(){
+              var idx = $safeIdx;
+              window.__bmManualQualityPinned = idx > 0;
+              try {
+                if (typeof jwplayer === 'function') {
+                  var jw = jwplayer();
+                  if (jw && typeof jw.setCurrentQuality === 'function') { jw.setCurrentQuality(idx); }
+                }
+              } catch(e){}
+            })();
+            """.trimIndent()
+        )
+    }
+
+    fun stepDownQuality() {
+        evalJs(
+            """
+            (function(){
+              try {
+                if (typeof jwplayer === 'function') {
+                  var jw = jwplayer();
+                  if (jw && typeof jw.getQualityLevels === 'function' && typeof jw.setCurrentQuality === 'function') {
+                    var levels = jw.getQualityLevels() || [];
+                    if (levels.length <= 1) return;
+                    function ph(lv) {
+                      var h = Number(lv && lv.height) || 0;
+                      if (h > 0) return h;
+                      var m = String((lv && lv.label) || '').match(/(\d{3,4})\s*p/i);
+                      return m ? Number(m[1]) : 0;
+                    }
+                    var curIdx = typeof jw.getCurrentQuality === 'function' ? Number(jw.getCurrentQuality()) : 0;
+                    var curH = (curIdx >= 0 && curIdx < levels.length) ? ph(levels[curIdx]) : 0;
+                    if (curH <= 0) {
+                      var v = document.querySelector('video');
+                      curH = (v && v.videoHeight) ? Number(v.videoHeight) : 0;
+                    }
+                    var nextIdx = -1, nextH = -1, lowIdx = -1, lowH = 999999;
+                    for (var i = 0; i < levels.length; i++) {
+                      var h = ph(levels[i]);
+                      if (h <= 0) continue;
+                      if (h < lowH) { lowH = h; lowIdx = i; }
+                      if (curH > 0 && h < curH && h > nextH) { nextH = h; nextIdx = i; }
+                    }
+                    var chosen = nextIdx >= 0 ? nextIdx : lowIdx;
+                    if (chosen >= 0 && chosen !== curIdx) { jw.setCurrentQuality(chosen); }
+                  }
+                }
+              } catch(e){}
+            })();
+            """.trimIndent()
+        )
+    }
+
     fun pollState(
         onState: (EmbedPlayerState) -> Unit
     ) {
         val js = """
             (function(){
               try {
-                if (!document.getElementById('busmovie-embed-fit') && document.head) {
-                  var st = document.createElement('style');
-                  st.id = 'busmovie-embed-fit';
-                  st.textContent = 'html,body,#rp-player,#player,.jwplayer,video{width:100%!important;height:100%!important;margin:0!important;padding:0!important;background:#000!important;overflow:hidden!important;} #rp-player > .skip-buttons, .skip-buttons{display:none!important;opacity:0!important;pointer-events:none!important;}';
-                  document.head.appendChild(st);
+                if (!window.__bmCssApplied) {
+                  if (document.getElementById('busmovie-embed-fit')) {
+                    window.__bmCssApplied = true;
+                  } else if (document.head) {
+                    var st = document.createElement('style');
+                    st.id = 'busmovie-embed-fit';
+                    st.textContent = 'html,body,#rp-player,#player,.jwplayer,video{width:100%!important;height:100%!important;margin:0!important;padding:0!important;background:#000!important;overflow:hidden!important;} #rp-player > .skip-buttons, .skip-buttons{display:none!important;opacity:0!important;pointer-events:none!important;}';
+                    document.head.appendChild(st);
+                    window.__bmCssApplied = true;
+                  }
                 }
               } catch(e){}
 
@@ -387,25 +579,80 @@ class EmbedWebController {
               var canSkipAd = false;
               var adSkipLabel = '';
               try {
-                var jwSkip = document.querySelector('.jw-skip.jw-skippable') || document.querySelector('.jw-skip');
+                var jwSkip = document.querySelector('.jw-skip.jw-skippable');
                 if (jwSkip) {
                   var cs = window.getComputedStyle ? window.getComputedStyle(jwSkip) : null;
                   var isShown = !cs || (cs.display !== 'none' && cs.visibility !== 'hidden' && cs.opacity !== '0');
-                  var isSkippable = jwSkip.classList && jwSkip.classList.contains('jw-skippable');
-                  if (isShown && isSkippable) {
+                  if (isShown) {
                     canSkipAd = true;
                     adSkipLabel = (jwSkip.innerText || jwSkip.textContent || '').trim();
                   }
                 }
               } catch(e){}
 
+              var qualities = [];
+              var currentQuality = 0;
+              try {
+                if (typeof jwplayer === 'function') {
+                  var jwQ = jwplayer();
+                  if (jwQ && typeof jwQ.getQualityLevels === 'function') {
+                    var lvls = jwQ.getQualityLevels() || [];
+                    for (var qi = 0; qi < lvls.length; qi++) {
+                      var lv = lvls[qi] || {};
+                      var qh = Number(lv.height) || 0;
+                      if (qh <= 0 && lv.label) {
+                        var qm = String(lv.label).match(/(\d{3,4})\s*p/i);
+                        qh = qm ? Number(qm[1]) : 0;
+                      }
+                      var qlbl = String(lv.label || (qh > 0 ? (qh + 'p') : (qi === 0 ? 'Tự động' : ('Mức ' + qi))));
+                      qualities.push({index: qi, label: qlbl, height: qh});
+                    }
+                    if (typeof jwQ.getCurrentQuality === 'function') {
+                      var cq = Number(jwQ.getCurrentQuality());
+                      currentQuality = (isFinite(cq) && cq >= 0) ? cq : 0;
+                    }
+                  }
+                }
+              } catch(e){}
+
+              function calcBufMs(v, durMs) {
+                try {
+                  if (v && v.buffered && v.buffered.length > 0 && isFinite(v.currentTime)) {
+                    var ct = v.currentTime;
+                    for (var bi = 0; bi < v.buffered.length; bi++) {
+                      var bs = v.buffered.start(bi), be = v.buffered.end(bi);
+                      if (ct >= bs - 0.5 && ct <= be) return Math.max(0, Math.floor((be - ct) * 1000));
+                    }
+                  }
+                  if (typeof jwplayer === 'function') {
+                    var jwB = jwplayer();
+                    if (jwB && typeof jwB.getBuffer === 'function' && durMs > 0) {
+                      var pct = Number(jwB.getBuffer()) || 0;
+                      var posPct = (v && isFinite(v.currentTime)) ? ((v.currentTime * 1000) / durMs) * 100 : 0;
+                      if (pct > posPct) return Math.max(0, Math.floor(((pct - posPct) / 100) * durMs));
+                    }
+                  }
+                } catch(e){}
+                return 0;
+              }
+
               var v = document.querySelector('video');
               if (v) {
+                if (v.preload !== 'auto') { try { v.preload = 'auto'; } catch(e){} }
                 var pos = isFinite(v.currentTime) ? Math.floor(v.currentTime * 1000) : 0;
                 var dur = (isFinite(v.duration) && v.duration > 0) ? Math.floor(v.duration * 1000) : 0;
+                var bufferedMs = calcBufMs(v, dur);
+                var jwSt = '';
+                try {
+                  if (typeof jwplayer === 'function') {
+                    var jwS = jwplayer();
+                    if (jwS && typeof jwS.getState === 'function') jwSt = jwS.getState() || '';
+                  }
+                } catch(e){}
+                var buffering = (!v.paused && !v.ended && (v.readyState < 3 || (bufferedMs < 1200 && v.readyState < 4))) || (jwSt === 'buffering');
                 var playing = !v.paused && !v.ended && v.readyState >= 2;
                 var vh = v.videoHeight || 0;
-                return JSON.stringify({hasVideo:true, playing:playing, pos:pos, dur:dur, ended:!!v.ended, vh:vh, canSkipAd:canSkipAd, adSkipLabel:adSkipLabel, embedIntroVisible:embedIntroVisible});
+                return JSON.stringify({hasVideo:true, playing:playing, buffering:buffering, bufferedMs:bufferedMs, pos:pos, dur:dur, ended:!!v.ended, vh:vh, canSkipAd:canSkipAd, adSkipLabel:adSkipLabel, embedIntroVisible:embedIntroVisible, qualities:qualities, currentQuality:currentQuality});
               }
               try {
                 if (typeof jwplayer === 'function') {
@@ -414,37 +661,45 @@ class EmbedWebController {
                     var st = typeof jw.getState === 'function' ? jw.getState() : '';
                     var p = Math.floor((jw.getPosition() || 0) * 1000);
                     var d = Math.floor((jw.getDuration() || 0) * 1000);
-                    return JSON.stringify({hasVideo:true, playing:st==='playing', pos:p, dur:d, ended:st==='complete', vh:0, canSkipAd:canSkipAd, adSkipLabel:adSkipLabel, embedIntroVisible:embedIntroVisible});
+                    var jb = calcBufMs(null, d);
+                    return JSON.stringify({hasVideo:true, playing:st==='playing', buffering:st==='buffering', bufferedMs:jb, pos:p, dur:d, ended:st==='complete', vh:0, canSkipAd:canSkipAd, adSkipLabel:adSkipLabel, embedIntroVisible:embedIntroVisible, qualities:qualities, currentQuality:currentQuality});
                   }
                 }
               } catch(e){}
-              return JSON.stringify({hasVideo:false, playing:false, pos:0, dur:0, ended:false, vh:0, canSkipAd:canSkipAd, adSkipLabel:adSkipLabel, embedIntroVisible:embedIntroVisible});
+              return JSON.stringify({hasVideo:false, playing:false, buffering:false, bufferedMs:0, pos:0, dur:0, ended:false, vh:0, canSkipAd:canSkipAd, adSkipLabel:adSkipLabel, embedIntroVisible:embedIntroVisible, qualities:qualities, currentQuality:currentQuality});
             })();
         """.trimIndent()
 
         mainHandler.post {
             val wv = webViewRef?.get() ?: return@post
-            wv.evaluateJavascript(js) { raw ->
-                if (raw.isNullOrBlank() || raw == "null") return@evaluateJavascript
-                runCatching {
-                    val decoded = (JSONTokener(raw).nextValue() as? String) ?: raw
-                    val trimmed = decoded.trim()
-                    if (!trimmed.startsWith("{")) return@runCatching
-                    val obj = JSONObject(trimmed)
-                    val adLabel = obj.optString("adSkipLabel", "").trim().takeIf { it.isNotEmpty() }
-                    onState(
-                        EmbedPlayerState(
-                            isPlaying = obj.optBoolean("playing", false),
-                            positionMs = obj.optLong("pos", 0L).coerceAtLeast(0L),
-                            durationMs = obj.optLong("dur", 0L).coerceAtLeast(0L),
-                            ended = obj.optBoolean("ended", false),
-                            hasVideo = obj.optBoolean("hasVideo", false),
-                            videoHeight = obj.optInt("vh", 0).coerceAtLeast(0),
-                            canSkipAd = obj.optBoolean("canSkipAd", false),
-                            adSkipLabel = adLabel,
-                            embedIntroButtonVisible = obj.optBoolean("embedIntroVisible", false)
+            runCatching {
+                wv.evaluateJavascript(js) { raw ->
+                    if (raw.isNullOrBlank() || raw == "null") return@evaluateJavascript
+                    runCatching {
+                        val decoded = (JSONTokener(raw).nextValue() as? String) ?: raw
+                        val trimmed = decoded.trim()
+                        if (!trimmed.startsWith("{")) return@runCatching
+                        val obj = JSONObject(trimmed)
+                        val adLabel = obj.optString("adSkipLabel", "").trim().takeIf { it.isNotEmpty() }
+                        val qLevels = parseEmbedQualityLevels(obj.optJSONArray("qualities"))
+                        onState(
+                            EmbedPlayerState(
+                                isPlaying = obj.optBoolean("playing", false),
+                                positionMs = obj.optLong("pos", 0L).coerceAtLeast(0L),
+                                durationMs = obj.optLong("dur", 0L).coerceAtLeast(0L),
+                                ended = obj.optBoolean("ended", false),
+                                hasVideo = obj.optBoolean("hasVideo", false),
+                                videoHeight = obj.optInt("vh", 0).coerceAtLeast(0),
+                                canSkipAd = obj.optBoolean("canSkipAd", false),
+                                adSkipLabel = adLabel,
+                                embedIntroButtonVisible = obj.optBoolean("embedIntroVisible", false),
+                                isBuffering = obj.optBoolean("buffering", false),
+                                bufferedAheadMs = obj.optLong("bufferedMs", 0L).coerceAtLeast(0L),
+                                qualityLevels = qLevels,
+                                currentQualityIndex = obj.optInt("currentQuality", 0).coerceAtLeast(0)
+                            )
                         )
-                    )
+                    }
                 }
             }
         }
@@ -452,8 +707,89 @@ class EmbedWebController {
 
     private fun evalJs(script: String) {
         mainHandler.post {
-            webViewRef?.get()?.evaluateJavascript(script, null)
+            runCatching {
+                webViewRef?.get()?.evaluateJavascript(script, null)
+            }
         }
+    }
+}
+
+private fun safelyDestroyWebView(wv: WebView) {
+    runCatching { (wv.parent as? ViewGroup)?.removeView(wv) }
+    runCatching {
+        wv.onPause()
+        wv.stopLoading()
+        wv.loadUrl("about:blank")
+        wv.removeAllViews()
+        wv.destroy()
+    }
+}
+
+private open class BaseEmbedWebViewClient(
+    private val embedUrl: String,
+    private val resumePositionMs: Long,
+    private val controller: EmbedWebController,
+    private val onLoadingChanged: (Boolean) -> Unit,
+    private val onError: (String?) -> Unit
+) : WebViewClient() {
+    override fun shouldOverrideUrlLoading(
+        view: WebView?,
+        request: WebResourceRequest?
+    ): Boolean {
+        val target = request?.url?.toString().orEmpty()
+        return !EmbedUrlPolicy.isAllowedNavigation(target, embedUrl)
+    }
+
+    override fun shouldInterceptRequest(
+        view: WebView?,
+        request: WebResourceRequest?
+    ): WebResourceResponse? {
+        val url = request?.url?.toString().orEmpty()
+        if (EmbedUrlPolicy.isBlockedTrackerOrAdHost(url)) {
+            return WebResourceResponse("text/plain", "utf-8", ByteArrayInputStream(ByteArray(0)))
+        }
+        return super.shouldInterceptRequest(view, request)
+    }
+
+    override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
+        onLoadingChanged(true)
+        onError(null)
+    }
+
+    override fun onPageFinished(view: WebView?, url: String?) {
+        onLoadingChanged(false)
+        controller.tryAutoStart(resumePositionMs / 1000.0)
+    }
+
+    override fun onReceivedError(
+        view: WebView?,
+        request: WebResourceRequest?,
+        error: WebResourceError?
+    ) {
+        if (request?.isForMainFrame == true) {
+            onLoadingChanged(false)
+            val msg = error?.description?.toString()?.takeIf { it.isNotBlank() }
+                ?: "Không thể kết nối tới nguồn phát"
+            onError(msg)
+        }
+    }
+}
+
+@RequiresApi(Build.VERSION_CODES.O)
+private class Api26EmbedWebViewClient(
+    embedUrl: String,
+    resumePositionMs: Long,
+    controller: EmbedWebController,
+    onLoadingChanged: (Boolean) -> Unit,
+    onError: (String?) -> Unit,
+    private val onRendererGone: (WebView?) -> Unit
+) : BaseEmbedWebViewClient(embedUrl, resumePositionMs, controller, onLoadingChanged, onError) {
+    override fun onRenderProcessGone(
+        view: WebView?,
+        detail: RenderProcessGoneDetail?
+    ): Boolean {
+        onRendererGone(view)
+        return true
     }
 }
 
@@ -464,10 +800,15 @@ fun EmbedWebPlayer(
     reloadNonce: Int,
     resumePositionMs: Long,
     controller: EmbedWebController,
+    maxQualityHeight: Int = 0,
     onStateUpdate: (EmbedPlayerState) -> Unit,
     onError: (String?) -> Unit
 ) {
     var isPageLoading by remember(embedUrl, reloadNonce) { mutableStateOf(true) }
+
+    LaunchedEffect(maxQualityHeight, embedUrl, reloadNonce) {
+        controller.setQualityCap(maxQualityHeight)
+    }
 
     LaunchedEffect(embedUrl, reloadNonce) {
         while (isActive) {
@@ -490,13 +831,7 @@ fun EmbedWebPlayer(
                 onDispose {
                     webViewHolder?.let { wv ->
                         controller.detach(wv)
-                        runCatching {
-                            wv.onPause()
-                            wv.stopLoading()
-                            wv.loadUrl("about:blank")
-                            wv.removeAllViews()
-                            wv.destroy()
-                        }
+                        safelyDestroyWebView(wv)
                     }
                     webViewHolder = null
                 }
@@ -504,98 +839,116 @@ fun EmbedWebPlayer(
 
             AndroidView(
                 factory = { ctx ->
-                    WebView(ctx).apply {
-                        layoutParams = ViewGroup.LayoutParams(
-                            ViewGroup.LayoutParams.MATCH_PARENT,
-                            ViewGroup.LayoutParams.MATCH_PARENT
-                        )
-                        setBackgroundColor(Color.BLACK)
-                        keepScreenOn = true
-                        // Prevent WebView from stealing TV remote D-pad focus away from Compose controls.
-                        isFocusable = false
-                        isFocusableInTouchMode = false
-                        descendantFocusability = ViewGroup.FOCUS_BLOCK_DESCENDANTS
+                    fun createConfiguredWebView(targetCtx: Context): WebView {
+                        return WebView(targetCtx).apply {
+                            layoutParams = ViewGroup.LayoutParams(
+                                ViewGroup.LayoutParams.MATCH_PARENT,
+                                ViewGroup.LayoutParams.MATCH_PARENT
+                            )
+                            setBackgroundColor(Color.BLACK)
+                            keepScreenOn = true
+                            // Prevent WebView from stealing TV remote D-pad focus away from Compose controls.
+                            isFocusable = false
+                            isFocusableInTouchMode = false
+                            descendantFocusability = ViewGroup.FOCUS_BLOCK_DESCENDANTS
 
-                        settings.apply {
-                            javaScriptEnabled = true
-                            domStorageEnabled = true
-                            mediaPlaybackRequiresUserGesture = false
-                            useWideViewPort = true
-                            loadWithOverviewMode = true
-                            javaScriptCanOpenWindowsAutomatically = false
-                            setSupportMultipleWindows(false)
-                            mixedContentMode = WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE
-                            userAgentString = "Mozilla/5.0 (Linux; Android 12; BusMovieTV) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36"
-                        }
-
-                        webChromeClient = object : WebChromeClient() {
-                            override fun onJsAlert(view: WebView?, url: String?, message: String?, result: JsResult?): Boolean {
-                                result?.cancel()
-                                return true
+                            settings.apply {
+                                javaScriptEnabled = true
+                                domStorageEnabled = true
+                                mediaPlaybackRequiresUserGesture = false
+                                useWideViewPort = true
+                                loadWithOverviewMode = true
+                                setSupportZoom(false)
+                                builtInZoomControls = false
+                                displayZoomControls = false
+                                allowFileAccess = false
+                                allowContentAccess = false
+                                databaseEnabled = false
+                                cacheMode = WebSettings.LOAD_DEFAULT
+                                javaScriptCanOpenWindowsAutomatically = false
+                                setSupportMultipleWindows(false)
+                                mixedContentMode = WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE
+                                userAgentString = "Mozilla/5.0 (Linux; Android 12; BusMovieTV) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36"
                             }
 
-                            override fun onJsConfirm(view: WebView?, url: String?, message: String?, result: JsResult?): Boolean {
-                                result?.cancel()
-                                return true
-                            }
-                        }
-
-                        webViewClient = object : WebViewClient() {
-                            override fun shouldOverrideUrlLoading(
-                                view: WebView?,
-                                request: WebResourceRequest?
-                            ): Boolean {
-                                val target = request?.url?.toString().orEmpty()
-                                return !EmbedUrlPolicy.isAllowedNavigation(target, embedUrl)
+                            runCatching {
+                                val cm = CookieManager.getInstance()
+                                cm.setAcceptCookie(true)
+                                cm.setAcceptThirdPartyCookies(this, true)
                             }
 
-                            override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
-                                isPageLoading = true
-                                onError(null)
-                            }
+                            webChromeClient = object : WebChromeClient() {
+                                override fun getDefaultVideoPoster(): Bitmap {
+                                    // Avoid stripped AOSP ROM Resource.NotFoundException or oversized default poster bitmaps.
+                                    return Bitmap.createBitmap(1, 1, Bitmap.Config.RGB_565).apply {
+                                        eraseColor(Color.BLACK)
+                                    }
+                                }
 
-                            override fun onPageFinished(view: WebView?, url: String?) {
-                                isPageLoading = false
-                                controller.tryAutoStart(resumePositionMs / 1000.0)
-                            }
+                                override fun onJsAlert(view: WebView?, url: String?, message: String?, result: JsResult?): Boolean {
+                                    result?.cancel()
+                                    return true
+                                }
 
-                            override fun onReceivedError(
-                                view: WebView?,
-                                request: WebResourceRequest?,
-                                error: WebResourceError?
-                            ) {
-                                if (request?.isForMainFrame == true) {
-                                    isPageLoading = false
-                                    val msg = error?.description?.toString()?.takeIf { it.isNotBlank() }
-                                        ?: "Không thể kết nối tới nguồn phát"
-                                    onError(msg)
+                                override fun onJsConfirm(view: WebView?, url: String?, message: String?, result: JsResult?): Boolean {
+                                    result?.cancel()
+                                    return true
                                 }
                             }
 
-                            override fun onRenderProcessGone(
-                                view: WebView?,
-                                detail: RenderProcessGoneDetail?
-                            ): Boolean {
-                                isPageLoading = false
-                                view?.let { wv ->
-                                    controller.detach(wv)
-                                    runCatching {
-                                        wv.stopLoading()
-                                        wv.destroy()
+                            val onLoadingChanged: (Boolean) -> Unit = { loading -> isPageLoading = loading }
+                            webViewClient = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                                Api26EmbedWebViewClient(
+                                    embedUrl = embedUrl,
+                                    resumePositionMs = resumePositionMs,
+                                    controller = controller,
+                                    onLoadingChanged = onLoadingChanged,
+                                    onError = onError,
+                                    onRendererGone = { goneView ->
+                                        isPageLoading = false
+                                        goneView?.let { wv ->
+                                            controller.detach(wv)
+                                            safelyDestroyWebView(wv)
+                                            if (webViewHolder === wv) {
+                                                webViewHolder = null
+                                            }
+                                        }
+                                        onError("Trình phát nhúng bị khởi động lại do thiếu bộ nhớ")
                                     }
-                                    if (webViewHolder === wv) {
-                                        webViewHolder = null
-                                    }
-                                }
-                                onError("Trình phát nhúng bị khởi động lại do thiếu bộ nhớ")
-                                return true
+                                )
+                            } else {
+                                BaseEmbedWebViewClient(
+                                    embedUrl = embedUrl,
+                                    resumePositionMs = resumePositionMs,
+                                    controller = controller,
+                                    onLoadingChanged = onLoadingChanged,
+                                    onError = onError
+                                )
+                            }
+
+                            controller.attach(this)
+                            webViewHolder = this
+                            val headers = mapOf("Referer" to "https://vsmov.com/")
+                            loadUrl(embedUrl, headers)
+                        }
+                    }
+
+                    try {
+                        createConfiguredWebView(ctx)
+                    } catch (_: Throwable) {
+                        try {
+                            createConfiguredWebView(ctx.applicationContext)
+                        } catch (_: Throwable) {
+                            isPageLoading = false
+                            onError("Thiết bị không hỗ trợ Android WebView cho nguồn nhúng này")
+                            View(ctx).apply {
+                                layoutParams = ViewGroup.LayoutParams(
+                                    ViewGroup.LayoutParams.MATCH_PARENT,
+                                    ViewGroup.LayoutParams.MATCH_PARENT
+                                )
+                                setBackgroundColor(Color.BLACK)
                             }
                         }
-
-                        controller.attach(this)
-                        webViewHolder = this
-                        val headers = mapOf("Referer" to "https://vsmov.com/")
-                        loadUrl(embedUrl, headers)
                     }
                 },
                 modifier = Modifier.fillMaxSize()

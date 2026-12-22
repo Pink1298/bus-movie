@@ -5,9 +5,13 @@ import android.net.ConnectivityManager
 import android.net.Network
 import android.net.NetworkCapabilities
 import android.net.NetworkRequest
+import android.net.TrafficStats
+import android.os.Build
+import android.os.Process
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import java.util.Locale
 
 enum class NetworkTransport(val label: String) {
     ETHERNET("LAN"),
@@ -17,11 +21,54 @@ enum class NetworkTransport(val label: String) {
     OFFLINE("Mất mạng")
 }
 
+enum class NetworkHealthLevel(val label: String) {
+    GOOD("Tốt"),
+    MODERATE("Trung bình"),
+    SLOW("Mạng chậm"),
+    OFFLINE("Mất mạng")
+}
+
+object NetworkSpeedFormatter {
+    fun formatBytesPerSec(bytesPerSec: Long): String {
+        if (bytesPerSec <= 0L) return "0 KB/s"
+        if (bytesPerSec < 1024L * 1024L) {
+            val kb = (bytesPerSec / 1024L).coerceAtLeast(1L)
+            return "$kb KB/s"
+        }
+        return String.format(Locale.US, "%.1f MB/s", bytesPerSec / (1024.0 * 1024.0))
+    }
+}
+
+object NetworkHealthPolicy {
+    fun evaluate(
+        isConnected: Boolean,
+        isBuffering: Boolean,
+        consecutiveBufferingSec: Int,
+        bufferedAheadMs: Long,
+        liveDownloadBytesPerSec: Long,
+        reportedDownstreamKbps: Int
+    ): NetworkHealthLevel {
+        if (!isConnected) return NetworkHealthLevel.OFFLINE
+        val slowByStall = isBuffering && consecutiveBufferingSec >= 4
+        val slowByThroughput = isBuffering && liveDownloadBytesPerSec in 1L until 250_000L
+        val slowByLowBufferAndSpeed =
+            bufferedAheadMs in 1L until 2_500L && liveDownloadBytesPerSec in 1L until 300_000L
+        if (slowByStall || slowByThroughput || slowByLowBufferAndSpeed) {
+            return NetworkHealthLevel.SLOW
+        }
+        if (isBuffering || bufferedAheadMs in 1L until 6_000L || reportedDownstreamKbps in 1 until 3_000) {
+            return NetworkHealthLevel.MODERATE
+        }
+        return NetworkHealthLevel.GOOD
+    }
+}
+
 data class NetworkState(
     val isConnected: Boolean = false,
     val isMetered: Boolean = false,
     val transport: NetworkTransport = NetworkTransport.OFFLINE,
-    val downstreamKbps: Int = 0
+    val downstreamKbps: Int = 0,
+    val signalStrengthDbm: Int? = null
 ) {
     val isMeteredCellular: Boolean
         get() = isConnected && (transport == NetworkTransport.CELLULAR || isMetered)
@@ -84,11 +131,13 @@ class NetworkMonitor(context: Context) {
         }
         val isMetered = !caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED)
         val downstream = caps.linkDownstreamBandwidthKbps.coerceAtLeast(0)
+        val signalDbm = extractSignalStrengthDbm(caps)
         val next = NetworkState(
             isConnected = true,
             isMetered = isMetered,
             transport = transport,
-            downstreamKbps = downstream
+            downstreamKbps = downstream,
+            signalStrengthDbm = signalDbm
         )
         _networkState.value = next
         _isConnected.value = true
@@ -110,7 +159,21 @@ class NetworkMonitor(context: Context) {
             isConnected = true,
             isMetered = isMetered,
             transport = transport,
-            downstreamKbps = downstream
+            downstreamKbps = downstream,
+            signalStrengthDbm = extractSignalStrengthDbm(caps)
         )
+    }
+
+    private fun extractSignalStrengthDbm(caps: NetworkCapabilities): Int? {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return null
+        val strength = caps.signalStrength
+        return if (strength != NetworkCapabilities.SIGNAL_STRENGTH_UNSPECIFIED) strength else null
+    }
+
+    fun sampleAppRxBytes(): Long {
+        val uidBytes = runCatching { TrafficStats.getUidRxBytes(Process.myUid()) }.getOrDefault(-1L)
+        if (uidBytes >= 0L) return uidBytes
+        val totalBytes = runCatching { TrafficStats.getTotalRxBytes() }.getOrDefault(-1L)
+        return totalBytes.coerceAtLeast(0L)
     }
 }

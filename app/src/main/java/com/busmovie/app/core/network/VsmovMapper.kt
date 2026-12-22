@@ -222,7 +222,7 @@ object VsmovMapper {
     fun normalizeWhitespace(input: String?): String =
         input?.replace(whitespaceRegex, " ")?.trim().orEmpty()
 
-    private fun stripHtml(input: String?): String {
+    internal fun stripHtml(input: String?): String {
         if (input.isNullOrBlank()) return ""
         var text = input.replace(htmlTagRegex, " ")
         namedEntities.forEach { (entity, replacement) ->

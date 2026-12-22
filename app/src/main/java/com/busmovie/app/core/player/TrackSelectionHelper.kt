@@ -3,6 +3,7 @@ package com.busmovie.app.core.player
 import androidx.annotation.OptIn
 import androidx.media3.common.C
 import androidx.media3.common.Format
+import androidx.media3.common.MimeTypes
 import androidx.media3.common.TrackSelectionOverride
 import androidx.media3.common.Tracks
 import androidx.media3.common.util.UnstableApi
@@ -105,7 +106,8 @@ object TrackSelectionPolicy {
         capabilities: DeviceDisplayCapabilities,
         capMode: QualityCapMode,
         isMeteredCellular: Boolean,
-        limitCellularTo720p: Boolean
+        limitCellularTo720p: Boolean,
+        capToNativeDisplayOnLowRam: Boolean = false
     ): Pair<Int, Int> {
         var maxW = if (capabilities.supportsHardware4kDecode) Int.MAX_VALUE else 1920
         var maxH = if (capabilities.supportsHardware4kDecode) Int.MAX_VALUE else 1080
@@ -118,7 +120,31 @@ object TrackSelectionPolicy {
             maxW = minOf(maxW, 1280)
             maxH = minOf(maxH, 720)
         }
+        if (capToNativeDisplayOnLowRam &&
+            capabilities.isLowRamDevice &&
+            capMode == QualityCapMode.AUTO_BEST &&
+            capabilities.displayHeight in 360..720
+        ) {
+            maxW = minOf(maxW, capabilities.displayWidth.coerceAtLeast(1280))
+            maxH = minOf(maxH, capabilities.displayHeight.coerceAtLeast(720))
+        }
         return maxW to maxH
+    }
+
+    fun effectiveMaxHeightForEmbed(
+        capabilities: DeviceDisplayCapabilities,
+        capMode: QualityCapMode,
+        isMeteredCellular: Boolean,
+        limitCellularTo720p: Boolean
+    ): Int {
+        val (_, maxH) = effectiveMaxVideoSize(
+            capabilities = capabilities,
+            capMode = capMode,
+            isMeteredCellular = isMeteredCellular,
+            limitCellularTo720p = limitCellularTo720p,
+            capToNativeDisplayOnLowRam = true
+        )
+        return if (maxH == Int.MAX_VALUE) 0 else maxH
     }
 }
 
@@ -153,6 +179,7 @@ object TrackSelectionHelper {
 
         var has4k = false
         val videoByHeight = mutableMapOf<Int, VideoQualityOption>()
+        val rawTextEntries = mutableListOf<Triple<Format, SubtitleTrackOption, Boolean>>()
 
         tracks.groups.forEachIndexed { groupIdx, group ->
             when (group.type) {
@@ -207,20 +234,38 @@ object TrackSelectionHelper {
                 C.TRACK_TYPE_TEXT -> {
                     for (trackIdx in 0 until group.length) {
                         val format = group.getTrackFormat(trackIdx)
-                        val label = buildTrackLabel(format, "Phụ đề ${subtitleOptions.size}")
+                        val isUnnamedCea = (format.sampleMimeType == MimeTypes.APPLICATION_CEA608 ||
+                            format.sampleMimeType == MimeTypes.APPLICATION_CEA708) &&
+                            format.label.isNullOrBlank() &&
+                            (format.language.isNullOrBlank() || format.language.equals("und", ignoreCase = true))
                         val isSelected = subtitlesEnabled && group.isTrackSelected(trackIdx)
-                        subtitleOptions += SubtitleTrackOption(
-                            id = "sub_${groupIdx}_$trackIdx",
-                            label = label,
-                            language = format.language,
-                            isOff = false,
-                            groupIndex = groupIdx,
-                            trackIndex = trackIdx,
-                            isSelected = isSelected
+                        rawTextEntries += Triple(
+                            format,
+                            SubtitleTrackOption(
+                                id = "sub_${groupIdx}_$trackIdx",
+                                label = "",
+                                language = format.language,
+                                isOff = false,
+                                groupIndex = groupIdx,
+                                trackIndex = trackIdx,
+                                isSelected = isSelected
+                            ),
+                            isUnnamedCea
                         )
                     }
                 }
             }
+        }
+
+        val hasRealSubtitles = rawTextEntries.any { !it.third }
+        val filteredTextEntries = if (hasRealSubtitles) {
+            rawTextEntries.filter { !it.third }
+        } else {
+            rawTextEntries
+        }
+        filteredTextEntries.forEach { (format, baseOption, _) ->
+            val label = buildTrackLabel(format, "Phụ đề ${subtitleOptions.size}")
+            subtitleOptions += baseOption.copy(label = label)
         }
 
         val sortedQualities = listOf(videoQualities.first()) +

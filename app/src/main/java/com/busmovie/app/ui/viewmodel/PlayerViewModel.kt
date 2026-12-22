@@ -1,10 +1,17 @@
 package com.busmovie.app.ui.viewmodel
 
 import android.content.Context
+import android.util.Log
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
 import androidx.media3.common.Player
+import com.busmovie.app.core.data.local.SubtitleBackgroundOpacity
+import com.busmovie.app.core.data.local.SubtitleEdgeStyle
+import com.busmovie.app.core.data.local.SubtitleStylePreferences
+import com.busmovie.app.core.data.local.SubtitleTextColor
+import com.busmovie.app.core.data.local.SubtitleTextSize
+import com.busmovie.app.core.data.local.SubtitleVerticalPosition
 import com.busmovie.app.core.data.local.UserPreferences
 import com.busmovie.app.core.data.local.UserPreferencesRepository
 import com.busmovie.app.core.data.repository.MovieRepository
@@ -13,7 +20,12 @@ import com.busmovie.app.core.model.EpisodeServer
 import com.busmovie.app.core.model.MovieDetail
 import com.busmovie.app.core.model.PlaybackSource
 import com.busmovie.app.core.model.WatchProgress
+import com.busmovie.app.core.network.VsmovEmbedHtmlParser
+import com.busmovie.app.core.network.VsmovEmbedResolver
+import com.busmovie.app.core.platform.NetworkHealthLevel
+import com.busmovie.app.core.platform.NetworkHealthPolicy
 import com.busmovie.app.core.platform.NetworkMonitor
+import com.busmovie.app.core.platform.NetworkSpeedFormatter
 import com.busmovie.app.core.platform.NetworkState
 import com.busmovie.app.core.player.AudioTrackOption
 import com.busmovie.app.core.player.BusMoviePlayerManager
@@ -24,8 +36,10 @@ import com.busmovie.app.core.player.PlaybackRetryController
 import com.busmovie.app.core.player.PlayerDiagnostics
 import com.busmovie.app.core.player.PlayerErrorEvent
 import com.busmovie.app.core.player.SubtitleTrackOption
+import com.busmovie.app.core.player.TrackSelectionPolicy
 import com.busmovie.app.core.player.VideoQualityOption
 import com.busmovie.app.ui.player.EmbedPlayerState
+import com.busmovie.app.ui.player.EmbedQualityLevel
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -65,8 +79,38 @@ object IntroSkipPolicy {
     }
 }
 
+object PlaybackSpeedPolicy {
+    val PRESETS: List<Float> = listOf(0.5f, 1.0f, 1.25f, 1.5f, 1.75f, 2.0f)
+    const val NORMAL_SPEED: Float = 1.0f
+    const val HOLD_BOOST_SPEED: Float = 2.0f
+
+    fun normalize(speed: Float): Float {
+        if (!speed.isFinite() || speed <= 0f) return NORMAL_SPEED
+        return PRESETS.minByOrNull { kotlin.math.abs(it - speed) } ?: NORMAL_SPEED
+    }
+
+    fun formatLabel(speed: Float): String = when (normalize(speed)) {
+        0.5f -> "0.5x"
+        1.0f -> "1x"
+        1.25f -> "1.25x"
+        1.5f -> "1.5x"
+        1.75f -> "1.75x"
+        2.0f -> "2x"
+        else -> "${speed}x"
+    }
+
+    fun formatOptionLabel(speed: Float): String = when (normalize(speed)) {
+        1.0f -> "1x (Bình thường)"
+        else -> formatLabel(speed)
+    }
+
+    fun effectiveSpeed(baseSpeed: Float, isHoldBoostActive: Boolean): Float =
+        if (isHoldBoostActive) HOLD_BOOST_SPEED else normalize(baseSpeed)
+}
+
 data class PlayerUiState(
     val isLoadingMovie: Boolean = true,
+    val isResolvingStream: Boolean = false,
     val movie: MovieDetail? = null,
     val serverIndex: Int = 0,
     val episodeIndex: Int = 0,
@@ -89,8 +133,20 @@ data class PlayerUiState(
     val introSkippedForCurrentEpisode: Boolean = false,
     val canSkipEmbedAd: Boolean = false,
     val embedAdSkipLabel: String? = null,
-    val embedIntroButtonVisible: Boolean = false
+    val embedIntroButtonVisible: Boolean = false,
+    val liveDownloadBytesPerSec: Long = 0L,
+    val bufferedAheadMs: Long = 0L,
+    val networkHealth: NetworkHealthLevel = NetworkHealthLevel.GOOD,
+    val embedQualities: List<EmbedQualityLevel> = emptyList(),
+    val embedCurrentQualityIndex: Int = 0,
+    val effectiveEmbedMaxHeight: Int = 0,
+    val embedStepDownNonce: Int = 0,
+    val playbackSpeed: Float = PlaybackSpeedPolicy.NORMAL_SPEED,
+    val isHoldSpeed2x: Boolean = false,
+    val subtitleStyle: SubtitleStylePreferences = SubtitleStylePreferences()
 ) {
+    val effectivePlaybackSpeed: Float
+        get() = PlaybackSpeedPolicy.effectiveSpeed(playbackSpeed, isHoldSpeed2x)
     val currentServer: EpisodeServer? get() = movie?.servers?.getOrNull(serverIndex)
     val currentEpisode: EpisodeItem? get() = currentServer?.episodes?.getOrNull(episodeIndex)
     val hasNextEpisode: Boolean
@@ -112,8 +168,8 @@ data class PlayerUiState(
 
 class PlayerViewModel(
     appContext: Context,
-    okHttpClient: OkHttpClient,
-    capabilities: DeviceDisplayCapabilities,
+    private val okHttpClient: OkHttpClient,
+    private val capabilities: DeviceDisplayCapabilities,
     private val movieSlug: String,
     private val initialServerIndex: Int,
     private val initialEpisodeIndex: Int,
@@ -125,22 +181,53 @@ class PlayerViewModel(
     private val networkMonitor: NetworkMonitor
 ) : ViewModel() {
 
-    val playerManager = BusMoviePlayerManager(
-        context = appContext,
-        okHttpClient = okHttpClient,
-        capabilities = capabilities,
-        isLowRamMode = initialPrefs.lowRamBufferMode || capabilities.isLowRamDevice,
-        isTvMode = isTvMode
-    )
+    private val appContext: Context = appContext.applicationContext
+    private var playerManagerInternal: BusMoviePlayerManager? = null
+    private var latestPrefs: UserPreferences = initialPrefs
+    private var latestNetState: NetworkState = networkMonitor.networkState.value
 
-    val trackState: StateFlow<ParsedTrackState> = playerManager.trackState
-    val diagnostics: StateFlow<PlayerDiagnostics> = playerManager.diagnosticsCollector.diagnostics
+    private val _trackState = MutableStateFlow(
+        ParsedTrackState(
+            qualities = listOf(
+                VideoQualityOption(
+                    id = TrackSelectionPolicy.AUTO_QUALITY_ID,
+                    label = "Tự động (ABR)",
+                    height = 0,
+                    bitrateBps = 0,
+                    isAuto = true
+                )
+            ),
+            selectedQualityId = TrackSelectionPolicy.AUTO_QUALITY_ID,
+            audioTracks = emptyList(),
+            subtitleTracks = emptyList(),
+            hasVerified4kTrack = false
+        )
+    )
+    val trackState: StateFlow<ParsedTrackState> = _trackState.asStateFlow()
+
+    private val _diagnostics = MutableStateFlow(
+        PlayerDiagnostics(
+            displayWidth = capabilities.displayWidth,
+            displayHeight = capabilities.displayHeight,
+            isDisplay4k = capabilities.isDisplay4k,
+            supportsHardware4kDecode = capabilities.supportsHardware4kDecode,
+            supported4kCodecs = capabilities.supported4kCodecs
+        )
+    )
+    val diagnostics: StateFlow<PlayerDiagnostics> = _diagnostics.asStateFlow()
 
     private val _uiState = MutableStateFlow(
         PlayerUiState(
             networkState = networkMonitor.networkState.value,
             introSkipSeconds = initialPrefs.introSkipSeconds,
-            autoSkipIntro = initialPrefs.autoSkipIntro
+            autoSkipIntro = initialPrefs.autoSkipIntro,
+            subtitleStyle = initialPrefs.subtitleStyle,
+            effectiveEmbedMaxHeight = TrackSelectionPolicy.effectiveMaxHeightForEmbed(
+                capabilities = capabilities,
+                capMode = initialPrefs.qualityCapMode,
+                isMeteredCellular = networkMonitor.networkState.value.isMeteredCellular,
+                limitCellularTo720p = initialPrefs.limitCellularTo720p
+            )
         )
     )
     val uiState: StateFlow<PlayerUiState> = _uiState.asStateFlow()
@@ -149,6 +236,9 @@ class PlayerViewModel(
     private var isReleased = false
 
     private val retryController = PlaybackRetryController()
+    private val embedResolver = VsmovEmbedResolver(okHttpClient)
+    private val failedDirectEmbedUrls = mutableSetOf<String>()
+    private var resolveJob: Job? = null
     private var retryJob: Job? = null
     private var countdownJob: Job? = null
     private var waitingForReconnectPositionMs: Long? = null
@@ -156,6 +246,12 @@ class PlayerViewModel(
     private var isLowRamMode: Boolean = initialPrefs.lowRamBufferMode || capabilities.isLowRamDevice
     private var embedSaveTick: Int = 0
     private var embedEndedHandled: Boolean = false
+    private var lastRxBytes: Long = 0L
+    private var lastRxSampleMs: Long = 0L
+    private var consecutiveBufferingSec: Int = 0
+    private var manualEmbedQualityPinned: Boolean = false
+    private var lastAutoStepDownMs: Long = 0L
+    private var smoothPlaybackSec: Int = 0
 
     private val exoListener = object : Player.Listener {
         override fun onIsPlayingChanged(isPlaying: Boolean) {
@@ -169,6 +265,14 @@ class PlayerViewModel(
                 retryController.reset()
                 waitingForReconnectPositionMs = null
                 _uiState.update { it.copy(statusBanner = null, fatalError = null) }
+                runCatching {
+                    val vSize = playerManagerInternal?.exoPlayer?.videoSize
+                    val srcType = (_uiState.value.currentSource as? PlaybackSource.DirectStream)?.streamType?.name ?: "UNKNOWN"
+                    Log.i(
+                        "BusMoviePlayer",
+                        "ExoPlayer STATE_READY streamType=$srcType video=${vSize?.width ?: 0}x${vSize?.height ?: 0}"
+                    )
+                }
             } else if (playbackState == Player.STATE_ENDED) {
                 saveProgressNow()
                 maybeStartAutoNextCountdown()
@@ -177,26 +281,26 @@ class PlayerViewModel(
     }
 
     init {
-        playerManager.setSubtitlesEnabled(initialPrefs.subtitlesEnabled)
-        playerManager.applyAutoQualityPolicy(
-            capMode = initialPrefs.qualityCapMode,
-            isMeteredCellular = networkMonitor.networkState.value.isMeteredCellular,
-            limitCellularTo720p = initialPrefs.limitCellularTo720p
-        )
-        playerManager.exoPlayer.addListener(exoListener)
-
         sessionScope.launch {
             combine(
                 preferencesRepository.preferences,
                 networkMonitor.networkState
             ) { prefs, netState -> prefs to netState }
                 .collect { (prefs, netState) ->
+                    latestPrefs = prefs
+                    latestNetState = netState
                     autoPlayNextEnabled = prefs.autoPlayNext
                     isLowRamMode = prefs.lowRamBufferMode || capabilities.isLowRamDevice
                     val wasOffline = !_uiState.value.networkState.isConnected
                     val wasMeteredCellular = _uiState.value.networkState.isMeteredCellular
 
-                    playerManager.applyAutoQualityPolicy(
+                    playerManagerInternal?.applyAutoQualityPolicy(
+                        capMode = prefs.qualityCapMode,
+                        isMeteredCellular = netState.isMeteredCellular,
+                        limitCellularTo720p = prefs.limitCellularTo720p
+                    )
+                    val embedMaxHeight = TrackSelectionPolicy.effectiveMaxHeightForEmbed(
+                        capabilities = capabilities,
                         capMode = prefs.qualityCapMode,
                         isMeteredCellular = netState.isMeteredCellular,
                         limitCellularTo720p = prefs.limitCellularTo720p
@@ -206,7 +310,9 @@ class PlayerViewModel(
                         it.copy(
                             networkState = netState,
                             introSkipSeconds = prefs.introSkipSeconds,
-                            autoSkipIntro = prefs.autoSkipIntro
+                            autoSkipIntro = prefs.autoSkipIntro,
+                            subtitleStyle = prefs.subtitleStyle,
+                            effectiveEmbedMaxHeight = embedMaxHeight
                         )
                     }
 
@@ -238,15 +344,45 @@ class PlayerViewModel(
                 }
         }
 
-        sessionScope.launch {
-            playerManager.lastErrorEvent.collect { err ->
-                if (err != null) handlePlayerError(err)
-            }
-        }
-
+        lastRxBytes = networkMonitor.sampleAppRxBytes()
+        lastRxSampleMs = System.currentTimeMillis()
         startPositionPolling()
         loadMovieAndStart()
     }
+
+    private fun getOrCreatePlayerManager(): BusMoviePlayerManager {
+        playerManagerInternal?.let { return it }
+        val mgr = BusMoviePlayerManager(
+            context = appContext,
+            okHttpClient = okHttpClient,
+            capabilities = capabilities,
+            isLowRamMode = isLowRamMode,
+            isTvMode = isTvMode
+        )
+        mgr.setSubtitlesEnabled(latestPrefs.subtitlesEnabled)
+        mgr.setPlaybackSpeed(_uiState.value.effectivePlaybackSpeed)
+        mgr.applyAutoQualityPolicy(
+            capMode = latestPrefs.qualityCapMode,
+            isMeteredCellular = latestNetState.isMeteredCellular,
+            limitCellularTo720p = latestPrefs.limitCellularTo720p
+        )
+        mgr.exoPlayer.addListener(exoListener)
+        sessionScope.launch {
+            mgr.trackState.collect { _trackState.value = it }
+        }
+        sessionScope.launch {
+            mgr.diagnosticsCollector.diagnostics.collect { _diagnostics.value = it }
+        }
+        sessionScope.launch {
+            mgr.lastErrorEvent.collect { err ->
+                if (err != null) handlePlayerError(err)
+            }
+        }
+        playerManagerInternal = mgr
+        return mgr
+    }
+
+    fun getExoPlayerOrNull() = playerManagerInternal?.exoPlayer
 
     private fun loadMovieAndStart() {
         sessionScope.launch {
@@ -297,6 +433,7 @@ class PlayerViewModel(
     private fun playCurrentSelection(startPosMs: Long) {
         cancelAutoNextCountdown()
         retryJob?.cancel()
+        resolveJob?.cancel()
         val state = _uiState.value
         val ep = state.currentEpisode
         val source = ep?.source ?: PlaybackSource.Unavailable
@@ -305,10 +442,15 @@ class PlayerViewModel(
             (introThresholdMs > 1_000L && startPosMs >= introThresholdMs - 1_000L)
         _uiState.update {
             it.copy(
+                isResolvingStream = false,
+                isHoldSpeed2x = false,
                 currentSource = source,
                 fatalError = null,
                 embedError = null,
                 embedVideoHeight = 0,
+                bufferedAheadMs = 0L,
+                embedQualities = emptyList(),
+                embedCurrentQualityIndex = 0,
                 introSkippedForCurrentEpisode = alreadyPastIntro,
                 canSkipEmbedAd = false,
                 embedAdSkipLabel = null,
@@ -317,41 +459,125 @@ class PlayerViewModel(
         }
         embedEndedHandled = false
         embedSaveTick = 0
+        consecutiveBufferingSec = 0
+        manualEmbedQualityPinned = false
+        smoothPlaybackSec = 0
         when (source) {
             is PlaybackSource.DirectStream -> {
-                playerManager.prepareStream(source, startPositionMs = startPosMs, autoPlay = true)
+                startDirectStreamPlayback(source, startPosMs)
             }
             is PlaybackSource.EmbedOnly -> {
-                playerManager.exoPlayer.stop()
-                _uiState.update {
-                    it.copy(
-                        embedResumePositionMs = startPosMs,
-                        positionMs = startPosMs,
-                        durationMs = 0L,
-                        isPlaying = false,
-                        isBuffering = false
-                    )
+                playerManagerInternal?.exoPlayer?.stop()
+                if (VsmovEmbedHtmlParser.isSupportedEmbedHost(source.embedUrl) &&
+                    source.embedUrl !in failedDirectEmbedUrls
+                ) {
+                    _uiState.update {
+                        it.copy(
+                            isResolvingStream = true,
+                            currentSource = PlaybackSource.Unavailable,
+                            positionMs = startPosMs,
+                            durationMs = 0L,
+                            isPlaying = false,
+                            isBuffering = false
+                        )
+                    }
+                    resolveJob = sessionScope.launch {
+                        val resolved = embedResolver.resolveToDirectHls(source.embedUrl)
+                        if (resolved != null) {
+                            _uiState.update {
+                                it.copy(
+                                    isResolvingStream = false,
+                                    currentSource = resolved,
+                                    fatalError = null,
+                                    embedError = null
+                                )
+                            }
+                            runCatching {
+                                getOrCreatePlayerManager().prepareStream(
+                                    resolved,
+                                    startPositionMs = startPosMs,
+                                    autoPlay = true
+                                )
+                            }.onFailure {
+                                failedDirectEmbedUrls.add(source.embedUrl)
+                                switchToEmbedFallback(source.embedUrl, startPosMs, banner = null)
+                            }
+                        } else {
+                            failedDirectEmbedUrls.add(source.embedUrl)
+                            switchToEmbedFallback(source.embedUrl, startPosMs, banner = null)
+                        }
+                    }
+                } else {
+                    _uiState.update {
+                        it.copy(
+                            isResolvingStream = false,
+                            embedResumePositionMs = startPosMs,
+                            positionMs = startPosMs,
+                            durationMs = 0L,
+                            isPlaying = false,
+                            isBuffering = false
+                        )
+                    }
                 }
             }
             PlaybackSource.Unavailable -> {
-                playerManager.exoPlayer.stop()
+                playerManagerInternal?.exoPlayer?.stop()
             }
         }
     }
 
+    private fun startDirectStreamPlayback(source: PlaybackSource.DirectStream, startPosMs: Long) {
+        runCatching {
+            getOrCreatePlayerManager().prepareStream(source, startPositionMs = startPosMs, autoPlay = true)
+        }.onFailure { err ->
+            val fallbackUrl = source.fallbackEmbedUrl
+            if (fallbackUrl != null && fallbackUrl !in failedDirectEmbedUrls) {
+                failedDirectEmbedUrls.add(fallbackUrl)
+                switchToEmbedFallback(fallbackUrl, startPosMs, banner = "Đang chuyển sang trình phát dự phòng...")
+            } else {
+                _uiState.update {
+                    it.copy(
+                        isResolvingStream = false,
+                        fatalError = "Không thể khởi tạo trình phát video (${err.localizedMessage ?: err.javaClass.simpleName})",
+                        statusBanner = null
+                    )
+                }
+            }
+        }
+    }
+
+    private fun switchToEmbedFallback(embedUrl: String, resumePosMs: Long, banner: String?) {
+        playerManagerInternal?.exoPlayer?.stop()
+        _uiState.update {
+            it.copy(
+                isResolvingStream = false,
+                currentSource = PlaybackSource.EmbedOnly(embedUrl),
+                embedResumePositionMs = resumePosMs,
+                positionMs = resumePosMs,
+                durationMs = 0L,
+                isPlaying = false,
+                isBuffering = false,
+                fatalError = null,
+                embedError = null,
+                statusBanner = banner
+            )
+        }
+    }
+
     private fun handlePlayerError(err: PlayerErrorEvent) {
+        val mgr = playerManagerInternal ?: return
         when (err) {
             is PlayerErrorEvent.Decoder4kFailure -> {
                 _uiState.update { it.copy(statusBanner = err.message, fatalError = null) }
-                val pos = playerManager.exoPlayer.currentPosition.coerceAtLeast(0L)
+                val pos = mgr.exoPlayer.currentPosition.coerceAtLeast(0L)
                 val source = _uiState.value.currentSource as? PlaybackSource.DirectStream ?: return
-                playerManager.clearErrorEvent()
-                playerManager.prepareStream(source, startPositionMs = pos, autoPlay = true)
+                mgr.clearErrorEvent()
+                mgr.prepareStream(source, startPositionMs = pos, autoPlay = true)
             }
 
             is PlayerErrorEvent.RecoverableNetworkOrSource -> {
-                playerManager.clearErrorEvent()
-                val resumePos = playerManager.exoPlayer.currentPosition
+                mgr.clearErrorEvent()
+                val resumePos = mgr.exoPlayer.currentPosition
                     .takeIf { it > 0L } ?: _uiState.value.positionMs
 
                 if (!networkMonitor.isConnected.value) {
@@ -370,10 +596,26 @@ class PlayerViewModel(
                             it.copy(statusBanner = "Lỗi luồng (${err.errorCodeName}). Thử lại lần ${retryController.attemptsUsed}...")
                         }
                         delay(delayMs)
-                        playCurrentSelection(startPosMs = resumePos)
+                        val activeDirect = _uiState.value.currentSource as? PlaybackSource.DirectStream
+                        if (activeDirect != null) {
+                            startDirectStreamPlayback(activeDirect, resumePos)
+                        } else {
+                            playCurrentSelection(startPosMs = resumePos)
+                        }
                     }
                 } else {
-                    tryFailoverToBackupServer(resumePos, err.message)
+                    val fallbackUrl = (_uiState.value.currentSource as? PlaybackSource.DirectStream)?.fallbackEmbedUrl
+                    if (fallbackUrl != null && fallbackUrl !in failedDirectEmbedUrls) {
+                        failedDirectEmbedUrls.add(fallbackUrl)
+                        retryController.reset()
+                        switchToEmbedFallback(
+                            embedUrl = fallbackUrl,
+                            resumePosMs = resumePos,
+                            banner = "Đang chuyển sang trình phát dự phòng..."
+                        )
+                    } else {
+                        tryFailoverToBackupServer(resumePos, err.message)
+                    }
                 }
             }
         }
@@ -415,7 +657,8 @@ class PlayerViewModel(
 
     fun retryManual() {
         retryController.reset()
-        val pos = playerManager.exoPlayer.currentPosition.takeIf { it > 0L } ?: _uiState.value.positionMs
+        failedDirectEmbedUrls.clear()
+        val pos = playerManagerInternal?.exoPlayer?.currentPosition?.takeIf { it > 0L } ?: _uiState.value.positionMs
         playCurrentSelection(startPosMs = pos)
     }
 
@@ -439,7 +682,7 @@ class PlayerViewModel(
             targetServer.episodes.getOrNull(matchingEpIdx)?.slug == currentEpSlug
         ) {
             if (state.currentSource is PlaybackSource.DirectStream) {
-                playerManager.exoPlayer.currentPosition.coerceAtLeast(0L)
+                playerManagerInternal?.exoPlayer?.currentPosition?.coerceAtLeast(0L) ?: state.positionMs.coerceAtLeast(0L)
             } else {
                 state.positionMs.coerceAtLeast(0L)
             }
@@ -479,7 +722,7 @@ class PlayerViewModel(
         val introSec = _uiState.value.introSkipSeconds
         if (introSec <= 0) return
         val targetMs = introSec * 1000L
-        val player = playerManager.exoPlayer
+        val player = playerManagerInternal?.exoPlayer ?: return
         val dur = player.duration.takeIf { it > 0L } ?: _uiState.value.durationMs
         val clampedTarget = if (dur > 5_000L) targetMs.coerceAtMost(dur - 1_000L) else targetMs
         player.seekTo(clampedTarget)
@@ -490,7 +733,7 @@ class PlayerViewModel(
     }
 
     fun togglePlayPause() {
-        val player = playerManager.exoPlayer
+        val player = playerManagerInternal?.exoPlayer ?: return
         if (player.isPlaying) {
             player.pause()
             saveProgressNow()
@@ -500,7 +743,7 @@ class PlayerViewModel(
     }
 
     fun seekBy(deltaMs: Long) {
-        val player = playerManager.exoPlayer
+        val player = playerManagerInternal?.exoPlayer ?: return
         val dur = player.duration.takeIf { it > 0L } ?: Long.MAX_VALUE
         val target = (player.currentPosition + deltaMs).coerceIn(0L, dur)
         player.seekTo(target)
@@ -508,20 +751,70 @@ class PlayerViewModel(
     }
 
     fun seekTo(positionMs: Long) {
-        val player = playerManager.exoPlayer
+        val player = playerManagerInternal?.exoPlayer ?: return
         val dur = player.duration.takeIf { it > 0L } ?: Long.MAX_VALUE
         val target = positionMs.coerceIn(0L, dur)
         player.seekTo(target)
         _uiState.update { it.copy(positionMs = target) }
     }
 
-    fun selectQuality(option: VideoQualityOption) = playerManager.selectQuality(option)
-    fun selectAudio(option: AudioTrackOption) = playerManager.selectAudio(option)
+    fun selectQuality(option: VideoQualityOption) {
+        playerManagerInternal?.selectQuality(option)
+    }
+
+    fun setPlaybackSpeed(speed: Float) {
+        val normalized = PlaybackSpeedPolicy.normalize(speed)
+        var targetEffective = normalized
+        _uiState.update { cur ->
+            targetEffective = PlaybackSpeedPolicy.effectiveSpeed(normalized, cur.isHoldSpeed2x)
+            cur.copy(playbackSpeed = normalized)
+        }
+        playerManagerInternal?.setPlaybackSpeed(targetEffective)
+    }
+
+    fun setHoldSpeed2x(active: Boolean) {
+        var targetEffective = PlaybackSpeedPolicy.NORMAL_SPEED
+        _uiState.update { cur ->
+            if (cur.isHoldSpeed2x == active) return
+            targetEffective = PlaybackSpeedPolicy.effectiveSpeed(cur.playbackSpeed, active)
+            cur.copy(isHoldSpeed2x = active)
+        }
+        playerManagerInternal?.setPlaybackSpeed(targetEffective)
+    }
+
+    fun selectAudio(option: AudioTrackOption) {
+        playerManagerInternal?.selectAudio(option)
+    }
+
     fun selectSubtitle(option: SubtitleTrackOption) {
-        playerManager.selectSubtitle(option)
+        playerManagerInternal?.selectSubtitle(option)
         sessionScope.launch {
             preferencesRepository.setSubtitlesEnabled(!option.isOff)
         }
+    }
+
+    fun setSubtitleTextSize(size: SubtitleTextSize) {
+        sessionScope.launch { preferencesRepository.setSubtitleTextSize(size) }
+    }
+
+    fun setSubtitleTextColor(color: SubtitleTextColor) {
+        sessionScope.launch { preferencesRepository.setSubtitleTextColor(color) }
+    }
+
+    fun setSubtitleBackgroundOpacity(opacity: SubtitleBackgroundOpacity) {
+        sessionScope.launch { preferencesRepository.setSubtitleBackgroundOpacity(opacity) }
+    }
+
+    fun setSubtitleEdgeStyle(edgeStyle: SubtitleEdgeStyle) {
+        sessionScope.launch { preferencesRepository.setSubtitleEdgeStyle(edgeStyle) }
+    }
+
+    fun setSubtitleVerticalPosition(position: SubtitleVerticalPosition) {
+        sessionScope.launch { preferencesRepository.setSubtitleVerticalPosition(position) }
+    }
+
+    fun resetSubtitleStyle() {
+        sessionScope.launch { preferencesRepository.resetSubtitleStyle() }
     }
 
     fun cancelAutoNextCountdown() {
@@ -552,12 +845,16 @@ class PlayerViewModel(
                 (cur.introSkipSeconds > 0 && embedState.positionMs >= (introMs - 500L))
             cur.copy(
                 isPlaying = embedState.isPlaying,
+                isBuffering = embedState.isBuffering,
+                bufferedAheadMs = embedState.bufferedAheadMs,
                 positionMs = if (embedState.positionMs > 0L || cur.positionMs == 0L) embedState.positionMs else cur.positionMs,
                 durationMs = if (embedState.durationMs > 0L) embedState.durationMs else cur.durationMs,
                 embedVideoHeight = if (embedState.videoHeight > 0) embedState.videoHeight else cur.embedVideoHeight,
                 canSkipEmbedAd = embedState.canSkipAd,
                 embedAdSkipLabel = embedState.adSkipLabel,
                 embedIntroButtonVisible = embedState.embedIntroButtonVisible,
+                embedQualities = if (embedState.qualityLevels.isNotEmpty()) embedState.qualityLevels else cur.embedQualities,
+                embedCurrentQualityIndex = embedState.currentQualityIndex,
                 introSkippedForCurrentEpisode = reachedPastIntro
             )
         }
@@ -574,6 +871,11 @@ class PlayerViewModel(
         } else if (!embedState.ended) {
             embedEndedHandled = false
         }
+    }
+
+    fun onEmbedManualQualitySelected(index: Int) {
+        manualEmbedQualityPinned = index > 0
+        _uiState.update { it.copy(embedCurrentQualityIndex = index.coerceAtLeast(0)) }
     }
 
     fun onEmbedError(message: String?) {
@@ -600,38 +902,110 @@ class PlayerViewModel(
             var tick = 0
             while (isActive) {
                 if (_uiState.value.currentSource is PlaybackSource.DirectStream) {
-                    val player = playerManager.exoPlayer
-                    val pos = player.currentPosition.coerceAtLeast(0L)
-                    val dur = player.duration.takeIf { it > 0L } ?: 0L
-                    val buffered = (player.bufferedPosition - pos).coerceAtLeast(0L)
-                    playerManager.diagnosticsCollector.updateBufferedMs(buffered)
+                    val mgr = playerManagerInternal
+                    if (mgr != null) {
+                        val player = mgr.exoPlayer
+                        val pos = player.currentPosition.coerceAtLeast(0L)
+                        val dur = player.duration.takeIf { it > 0L } ?: 0L
+                        val buffered = (player.bufferedPosition - pos).coerceAtLeast(0L)
+                        mgr.diagnosticsCollector.updateBufferedMs(buffered)
 
-                    val remaining = if (dur > 0L) (dur - pos).coerceAtLeast(0L) else Long.MAX_VALUE
-                    val preloadAllowed = NextEpisodePreloadGuard.shouldPreloadNextEpisode(
-                        isAutoPlayNextEnabled = autoPlayNextEnabled && _uiState.value.hasNextEpisode,
-                        remainingMs = remaining,
-                        bufferedMs = buffered,
-                        isLowRamMode = isLowRamMode,
-                        isCurrentlyRebuffering = _uiState.value.isBuffering
-                    )
-
-                    _uiState.update { cur ->
-                        val introMs = cur.introSkipSeconds * 1000L
-                        val pastIntro = cur.introSkippedForCurrentEpisode ||
-                            (cur.introSkipSeconds > 0 && pos >= (introMs - 500L))
-                        cur.copy(
-                            positionMs = pos,
-                            durationMs = dur,
-                            isPreloadAllowed = preloadAllowed,
-                            introSkippedForCurrentEpisode = pastIntro
+                        val remaining = if (dur > 0L) (dur - pos).coerceAtLeast(0L) else Long.MAX_VALUE
+                        val preloadAllowed = NextEpisodePreloadGuard.shouldPreloadNextEpisode(
+                            isAutoPlayNextEnabled = autoPlayNextEnabled && _uiState.value.hasNextEpisode,
+                            remainingMs = remaining,
+                            bufferedMs = buffered,
+                            isLowRamMode = isLowRamMode,
+                            isCurrentlyRebuffering = _uiState.value.isBuffering
                         )
-                    }
 
-                    tick++
-                    if (tick % 10 == 0 && player.isPlaying) {
-                        saveProgressNow()
+                        _uiState.update { cur ->
+                            val introMs = cur.introSkipSeconds * 1000L
+                            val pastIntro = cur.introSkippedForCurrentEpisode ||
+                                (cur.introSkipSeconds > 0 && pos >= (introMs - 500L))
+                            cur.copy(
+                                positionMs = pos,
+                                durationMs = dur,
+                                bufferedAheadMs = buffered,
+                                isPreloadAllowed = preloadAllowed,
+                                introSkippedForCurrentEpisode = pastIntro
+                            )
+                        }
+
+                        tick++
+                        if (tick % 10 == 0 && player.isPlaying) {
+                            saveProgressNow()
+                        }
                     }
                 }
+
+                val now = System.currentTimeMillis()
+                val currentRx = networkMonitor.sampleAppRxBytes()
+                val dtMs = (now - lastRxSampleMs).coerceAtLeast(1L)
+                val liveBytesPerSec = if (lastRxSampleMs > 0L && currentRx >= lastRxBytes) {
+                    ((currentRx - lastRxBytes) * 1000L) / dtMs
+                } else 0L
+                lastRxBytes = currentRx
+                lastRxSampleMs = now
+
+                val curState = _uiState.value
+                val activeBuffering = curState.isBuffering
+                if (activeBuffering && curState.currentSource != PlaybackSource.Unavailable) {
+                    consecutiveBufferingSec++
+                    smoothPlaybackSec = 0
+                } else if (curState.isPlaying) {
+                    consecutiveBufferingSec = 0
+                    smoothPlaybackSec++
+                } else {
+                    consecutiveBufferingSec = 0
+                    smoothPlaybackSec = 0
+                }
+
+                val health = NetworkHealthPolicy.evaluate(
+                    isConnected = curState.networkState.isConnected,
+                    isBuffering = activeBuffering,
+                    consecutiveBufferingSec = consecutiveBufferingSec,
+                    bufferedAheadMs = curState.bufferedAheadMs,
+                    liveDownloadBytesPerSec = liveBytesPerSec,
+                    reportedDownstreamKbps = curState.networkState.downstreamKbps
+                )
+
+                var nextStepDownNonce = curState.embedStepDownNonce
+                var nextBanner = curState.statusBanner
+                when (curState.currentSource) {
+                    is PlaybackSource.EmbedOnly -> {
+                        if (consecutiveBufferingSec >= 8 &&
+                            !manualEmbedQualityPinned &&
+                            now - lastAutoStepDownMs >= 20_000L &&
+                            curState.embedQualities.size > 1
+                        ) {
+                            nextStepDownNonce++
+                            lastAutoStepDownMs = now
+                            nextBanner = "Mạng chậm (${NetworkSpeedFormatter.formatBytesPerSec(liveBytesPerSec)}) — tự hạ chất lượng để giảm giật lag"
+                        } else if (consecutiveBufferingSec >= 10 && nextBanner == null) {
+                            nextBanner = "Mạng đang chậm (${NetworkSpeedFormatter.formatBytesPerSec(liveBytesPerSec)}) — đang đệm hoặc bấm Server để đổi nguồn nhanh hơn"
+                        }
+                    }
+                    is PlaybackSource.DirectStream -> {
+                        if (consecutiveBufferingSec >= 8 && nextBanner == null) {
+                            nextBanner = "Mạng đang chậm (${NetworkSpeedFormatter.formatBytesPerSec(liveBytesPerSec)}) — ABR đang tự điều chỉnh chất lượng..."
+                        }
+                    }
+                    PlaybackSource.Unavailable -> Unit
+                }
+                if (smoothPlaybackSec >= 3 && (nextBanner?.startsWith("Mạng chậm") == true || nextBanner?.startsWith("Mạng đang chậm") == true)) {
+                    nextBanner = null
+                }
+
+                _uiState.update { cur ->
+                    cur.copy(
+                        liveDownloadBytesPerSec = liveBytesPerSec,
+                        networkHealth = health,
+                        embedStepDownNonce = nextStepDownNonce,
+                        statusBanner = nextBanner
+                    )
+                }
+
                 delay(1000L)
             }
         }
@@ -639,8 +1013,9 @@ class PlayerViewModel(
 
     fun pauseForBackground() {
         if (isReleased) return
-        if (playerManager.exoPlayer.isPlaying) {
-            playerManager.exoPlayer.pause()
+        setHoldSpeed2x(false)
+        if (playerManagerInternal?.exoPlayer?.isPlaying == true) {
+            playerManagerInternal?.exoPlayer?.pause()
         }
         saveProgressNow()
     }
@@ -653,11 +1028,12 @@ class PlayerViewModel(
 
         val (pos, dur) = when (state.currentSource) {
             is PlaybackSource.DirectStream -> {
-                if (isReleased) {
+                val player = playerManagerInternal?.exoPlayer
+                if (isReleased || player == null) {
                     state.positionMs.coerceAtLeast(0L) to state.durationMs.coerceAtLeast(0L)
                 } else {
-                    val p = playerManager.exoPlayer.currentPosition.coerceAtLeast(0L)
-                    val d = playerManager.exoPlayer.duration.takeIf { it > 0L } ?: state.durationMs
+                    val p = player.currentPosition.coerceAtLeast(0L)
+                    val d = player.duration.takeIf { it > 0L } ?: state.durationMs
                     p to d
                 }
             }
@@ -690,10 +1066,14 @@ class PlayerViewModel(
         if (isReleased) return
         saveProgressNow()
         isReleased = true
+        resolveJob?.cancel()
         retryJob?.cancel()
         countdownJob?.cancel()
-        playerManager.exoPlayer.removeListener(exoListener)
-        playerManager.release()
+        playerManagerInternal?.let { mgr ->
+            mgr.exoPlayer.removeListener(exoListener)
+            mgr.release()
+        }
+        playerManagerInternal = null
         sessionScope.cancel()
     }
 

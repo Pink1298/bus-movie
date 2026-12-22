@@ -7,6 +7,7 @@ import android.os.Build
 import android.os.Bundle
 import android.util.Rational
 import android.view.KeyEvent
+import android.view.Window
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.annotation.RequiresApi
@@ -17,9 +18,11 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import com.busmovie.app.core.data.local.UserPreferences
 import com.busmovie.app.core.platform.TvModeDetector
+import com.busmovie.app.ui.common.AppUpdateHost
 import com.busmovie.app.ui.mobile.MobileApp
 import com.busmovie.app.ui.theme.BusMovieTheme
 import com.busmovie.app.ui.tv.TvApp
+import kotlinx.coroutines.delay
 
 class MainActivity : ComponentActivity() {
     private var pipAllowed by mutableStateOf(false)
@@ -50,9 +53,14 @@ class MainActivity : ComponentActivity() {
             LaunchedEffect(pipAllowed, tvEnv.effectiveTvMode) {
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && !tvEnv.effectiveTvMode) {
                     runCatching {
-                        setPictureInPictureParams(buildPipParams(pipAllowed))
+                        Api26PipHelper.updateParams(this@MainActivity, pipAllowed)
                     }
                 }
+            }
+
+            LaunchedEffect(Unit) {
+                delay(3500L)
+                appContainer.appUpdateManager.checkForUpdates(silent = true)
             }
 
             BusMovieTheme {
@@ -60,18 +68,24 @@ class MainActivity : ComponentActivity() {
                     TvApp(
                         appContext = applicationContext,
                         container = appContainer,
-                        tvEnv = tvEnv
+                        tvEnv = tvEnv,
+                        currentPrefs = prefs
                     )
                 } else {
                     MobileApp(
                         appContext = applicationContext,
                         container = appContainer,
                         tvEnv = tvEnv,
+                        currentPrefs = prefs,
                         onPipAllowedChanged = { pipAllowed = it },
                         onEnterPipRequested = { enterPipIfSupported() },
                         isInPipMode = isInPipModeState
                     )
                 }
+                AppUpdateHost(
+                    updateManager = appContainer.appUpdateManager,
+                    isTvMode = tvEnv.effectiveTvMode
+                )
             }
         }
     }
@@ -91,8 +105,16 @@ class MainActivity : ComponentActivity() {
         isInPipModeState = isInPictureInPictureMode
     }
 
-    @RequiresApi(Build.VERSION_CODES.O)
-    private fun buildPipParams(autoEnter: Boolean): PictureInPictureParams {
+    private fun enterPipIfSupported() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            runCatching { Api26PipHelper.enterPip(this, pipAllowed) }
+        }
+    }
+}
+
+@RequiresApi(Build.VERSION_CODES.O)
+private object Api26PipHelper {
+    fun buildParams(window: Window, autoEnter: Boolean): PictureInPictureParams {
         val builder = PictureInPictureParams.Builder()
             .setAspectRatio(Rational(16, 9))
         val w = window.decorView.width
@@ -106,9 +128,11 @@ class MainActivity : ComponentActivity() {
         return builder.build()
     }
 
-    private fun enterPipIfSupported() {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            runCatching { enterPictureInPictureMode(buildPipParams(pipAllowed)) }
-        }
+    fun updateParams(activity: MainActivity, autoEnter: Boolean) {
+        activity.setPictureInPictureParams(buildParams(activity.window, autoEnter))
+    }
+
+    fun enterPip(activity: MainActivity, autoEnter: Boolean) {
+        activity.enterPictureInPictureMode(buildParams(activity.window, autoEnter))
     }
 }

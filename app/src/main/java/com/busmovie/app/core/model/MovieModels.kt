@@ -1,15 +1,35 @@
 package com.busmovie.app.core.model
 
+enum class MovieSourceProvider(val key: String, val displayName: String) {
+    VSMOV("vsmov", "VSMOV"),
+    KKPHIM("kkphim", "KKPhim")
+}
+
+data class ActiveSourceInfo(
+    val provider: MovieSourceProvider = MovieSourceProvider.VSMOV,
+    val isFallbackActive: Boolean = false
+)
+
 enum class StreamType {
     HLS,
     DASH,
     MP4
 }
 
+data class ExternalSubtitle(
+    val url: String,
+    val label: String,
+    val language: String,
+    val isDefault: Boolean = false
+)
+
 sealed interface PlaybackSource {
     data class DirectStream(
         val url: String,
-        val streamType: StreamType
+        val streamType: StreamType,
+        val headers: Map<String, String> = emptyMap(),
+        val subtitles: List<ExternalSubtitle> = emptyList(),
+        val fallbackEmbedUrl: String? = null
     ) : PlaybackSource
 
     data class EmbedOnly(
@@ -121,10 +141,14 @@ data class PagedResult<T>(
     val pagination: PaginationInfo
 )
 
-enum class CatalogListKind(val apiPath: String, val displayName: String) {
-    NEW_UPDATES("phim-moi-cap-nhat", "Phim mới cập nhật"),
-    SINGLE_MOVIES("phim-le", "Phim lẻ"),
-    SERIES_MOVIES("phim-bo", "Phim bộ")
+enum class CatalogListKind(
+    val apiPath: String,
+    val displayName: String,
+    val queryTypeParam: String?
+) {
+    NEW_UPDATES("phim-moi-cap-nhat", "Phim mới cập nhật", null),
+    SINGLE_MOVIES("phim-le", "Phim lẻ", "single"),
+    SERIES_MOVIES("phim-bo", "Phim bộ", "series")
 }
 
 data class CatalogFilter(
@@ -133,7 +157,14 @@ data class CatalogFilter(
     val categorySlug: String? = null,
     val countrySlug: String? = null,
     val year: Int? = null
-)
+) {
+    val hasActiveCriteria: Boolean
+        get() = keyword.isNotBlank() ||
+            categorySlug != null ||
+            countrySlug != null ||
+            year != null ||
+            listKind != CatalogListKind.NEW_UPDATES
+}
 
 data class WatchProgress(
     val movieSlug: String,

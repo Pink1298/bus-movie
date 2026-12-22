@@ -54,6 +54,7 @@ import androidx.tv.material3.SurfaceDefaults
 import androidx.tv.material3.Text
 import com.busmovie.app.AppContainer
 import com.busmovie.app.R
+import com.busmovie.app.core.data.local.UserPreferences
 import com.busmovie.app.core.platform.TvEnvironmentInfo
 import com.busmovie.app.ui.player.PlayerScreen
 import com.busmovie.app.ui.theme.BusMovieColors
@@ -62,8 +63,6 @@ import com.busmovie.app.ui.viewmodel.DetailViewModel
 import com.busmovie.app.ui.viewmodel.HomeViewModel
 import com.busmovie.app.ui.viewmodel.PlayerViewModel
 import com.busmovie.app.ui.viewmodel.SettingsViewModel
-import kotlinx.coroutines.flow.first
-import kotlinx.coroutines.runBlocking
 
 private enum class TvSection(val label: String, val icon: ImageVector) {
     HOME("Trang chủ", Icons.Default.Home),
@@ -109,7 +108,8 @@ private val TvRouteSaver = listSaver<TvRoute?, Any>(
 fun TvApp(
     appContext: android.content.Context,
     container: AppContainer,
-    tvEnv: TvEnvironmentInfo
+    tvEnv: TvEnvironmentInfo,
+    currentPrefs: UserPreferences
 ) {
     var activeSection by rememberSaveable { mutableStateOf(TvSection.HOME) }
     var route by rememberSaveable(stateSaver = TvRouteSaver) { mutableStateOf<TvRoute?>(null) }
@@ -121,6 +121,8 @@ fun TvApp(
     val settingsVm: SettingsViewModel = viewModel(
         factory = SettingsViewModel.Factory(
             preferencesRepository = container.preferencesRepository,
+            movieRepository = container.movieRepository,
+            appUpdateManager = container.appUpdateManager,
             capabilities = container.deviceCapabilities,
             tvEnvironment = tvEnv
         )
@@ -129,7 +131,6 @@ fun TvApp(
     when (val r = currentRoute) {
         is TvRoute.Player -> {
             val playerVm = remember(r.slug, r.serverIndex, r.episodeIndex, r.resume) {
-                val prefs = runBlocking { container.preferencesRepository.preferences.first() }
                 PlayerViewModel(
                     appContext = appContext,
                     okHttpClient = container.okHttpClient,
@@ -139,7 +140,7 @@ fun TvApp(
                     initialEpisodeIndex = r.episodeIndex,
                     resumeFromSaved = r.resume,
                     isTvMode = true,
-                    initialPrefs = prefs,
+                    initialPrefs = currentPrefs,
                     movieRepository = container.movieRepository,
                     preferencesRepository = container.preferencesRepository,
                     networkMonitor = container.networkMonitor

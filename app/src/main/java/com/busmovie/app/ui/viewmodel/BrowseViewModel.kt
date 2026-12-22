@@ -14,6 +14,7 @@ import kotlinx.coroutines.async
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.drop
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 
@@ -44,6 +45,13 @@ class BrowseViewModel(
     init {
         loadTaxons()
         loadPage(1, append = false)
+        viewModelScope.launch {
+            repository.sourceMode.drop(1).collect {
+                repository.resetFailoverState()
+                loadTaxons(force = true)
+                loadPage(1, append = false)
+            }
+        }
     }
 
     fun ensureTaxonsLoaded() {
@@ -53,8 +61,9 @@ class BrowseViewModel(
         }
     }
 
-    private fun loadTaxons() {
-        if (taxonJob?.isActive == true) return
+    private fun loadTaxons(force: Boolean = false) {
+        if (!force && taxonJob?.isActive == true) return
+        if (force) taxonJob?.cancel()
         taxonJob = viewModelScope.launch {
             val catDef = async { repository.getCategories() }
             val ctryDef = async { repository.getCountries() }
@@ -80,12 +89,7 @@ class BrowseViewModel(
     fun selectListKind(kind: CatalogListKind) {
         _uiState.update {
             it.copy(
-                filter = it.filter.copy(
-                    listKind = kind,
-                    keyword = "",
-                    categorySlug = null,
-                    countrySlug = null
-                )
+                filter = it.filter.copy(listKind = kind)
             )
         }
         loadPage(1, append = false)
@@ -94,11 +98,7 @@ class BrowseViewModel(
     fun selectCategory(slug: String?) {
         _uiState.update {
             it.copy(
-                filter = it.filter.copy(
-                    keyword = "",
-                    categorySlug = slug,
-                    countrySlug = if (slug != null) null else it.filter.countrySlug
-                )
+                filter = it.filter.copy(categorySlug = slug)
             )
         }
         loadPage(1, append = false)
@@ -107,11 +107,7 @@ class BrowseViewModel(
     fun selectCountry(slug: String?) {
         _uiState.update {
             it.copy(
-                filter = it.filter.copy(
-                    keyword = "",
-                    countrySlug = slug,
-                    categorySlug = if (slug != null) null else it.filter.categorySlug
-                )
+                filter = it.filter.copy(countrySlug = slug)
             )
         }
         loadPage(1, append = false)

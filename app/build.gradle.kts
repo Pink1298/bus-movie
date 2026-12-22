@@ -26,6 +26,17 @@ android {
         versionCode = 1
         versionName = "1.0.0"
 
+        buildConfigField(
+            "String",
+            "UPDATE_MANIFEST_URL",
+            "\"https://raw.githubusercontent.com/Pink1298/bus-movie/main/release/update.json\""
+        )
+        buildConfigField(
+            "String",
+            "GITHUB_RELEASES_API_URL",
+            "\"https://api.github.com/repos/Pink1298/bus-movie/releases/latest\""
+        )
+
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
 

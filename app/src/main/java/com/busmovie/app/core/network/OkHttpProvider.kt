@@ -57,6 +57,27 @@ object OkHttpProvider {
             .build()
     }
 
+    /**
+     * Lightweight image loader client so poster preloads stay capped and never saturate slow Wi-Fi
+     * sockets needed by active video playback.
+     */
+    fun createImageClient(isDebug: Boolean = false): OkHttpClient {
+        val dispatcher = Dispatcher().apply {
+            maxRequests = 8
+            maxRequestsPerHost = 4
+        }
+        return OkHttpClient.Builder()
+            .dispatcher(dispatcher)
+            .connectionPool(ConnectionPool(4, 2, TimeUnit.MINUTES))
+            .connectTimeout(10, TimeUnit.SECONDS)
+            .readTimeout(15, TimeUnit.SECONDS)
+            .retryOnConnectionFailure(true)
+            .followRedirects(true)
+            .followSslRedirects(true)
+            .addInterceptor(headerInterceptor(isDebug))
+            .build()
+    }
+
     private fun headerInterceptor(isDebug: Boolean): Interceptor = Interceptor { chain ->
         val request = chain.request().newBuilder()
             .header("User-Agent", "BusMovieAndroid/1.0 (ExoPlayer/Media3)")

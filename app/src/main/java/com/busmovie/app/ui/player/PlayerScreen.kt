@@ -1,7 +1,9 @@
 package com.busmovie.app.ui.player
 
 import android.app.Activity
+import android.content.Intent
 import android.content.pm.ActivityInfo
+import android.net.Uri
 import android.os.Build
 import android.view.KeyEvent
 import android.view.WindowManager
@@ -12,14 +14,17 @@ import androidx.compose.animation.fadeOut
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
-import androidx.compose.foundation.clickable
 import androidx.compose.foundation.focusable
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -32,6 +37,7 @@ import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
@@ -52,6 +58,7 @@ import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Replay10
 import androidx.compose.material.icons.filled.SkipNext
+import androidx.compose.material.icons.filled.Speed
 import androidx.compose.material.icons.filled.Subtitles
 import androidx.compose.material.icons.filled.TouchApp
 import androidx.compose.material.icons.filled.Tune
@@ -82,35 +89,56 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.onFocusChanged
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.key.onPreviewKeyEvent
+import androidx.compose.ui.input.pointer.PointerEventPass
+import androidx.compose.ui.input.pointer.PointerId
+import androidx.compose.ui.input.pointer.PointerInputScope
+import androidx.compose.ui.input.pointer.changedToDown
+import androidx.compose.ui.input.pointer.changedToUpIgnoreConsumed
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.IntOffset
+import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.media3.ui.CaptionStyleCompat
 import androidx.media3.ui.PlayerView
+import androidx.media3.ui.SubtitleView
+import coil.imageLoader
 import com.busmovie.app.MainActivity
+import com.busmovie.app.core.data.local.SubtitleBackgroundOpacity
+import com.busmovie.app.core.data.local.SubtitleEdgeStyle
+import com.busmovie.app.core.data.local.SubtitleStylePreferences
+import com.busmovie.app.core.data.local.SubtitleTextColor
+import com.busmovie.app.core.data.local.SubtitleTextSize
+import com.busmovie.app.core.data.local.SubtitleVerticalPosition
 import com.busmovie.app.core.model.PlaybackSource
+import com.busmovie.app.core.platform.NetworkHealthLevel
+import com.busmovie.app.core.platform.NetworkSpeedFormatter
+import com.busmovie.app.ui.common.SubtitlePreviewBox
 import com.busmovie.app.ui.common.formatDurationMs
 import com.busmovie.app.ui.theme.BusMovieBrushes
 import com.busmovie.app.ui.theme.BusMovieColors
+import com.busmovie.app.ui.viewmodel.PlaybackSpeedPolicy
 import com.busmovie.app.ui.viewmodel.PlayerViewModel
 import kotlinx.coroutines.delay
 
 private enum class PlayerModal {
-    EPISODES, SERVERS, QUALITY, AUDIO, SUBTITLES
+    EPISODES, SERVERS, QUALITY, SPEED, AUDIO, SUBTITLES, SUBTITLE_STYLE
 }
 
 @Composable
@@ -219,6 +247,11 @@ fun PlayerScreen(
         onPipAllowedChanged(canUsePip && state.isPlaying)
     }
 
+    // Reclaim poster bitmap RAM before WebView renderer and video hardware decoder allocate buffers.
+    LaunchedEffect(Unit) {
+        runCatching { context.imageLoader.memoryCache?.clear() }
+    }
+
     // Mobile: enter landscape fullscreen while on player, restore on exit.
     DisposableEffect(isTvMode) {
         if (!isTvMode && activity != null) {
@@ -236,14 +269,19 @@ fun PlayerScreen(
     DisposableEffect(activity) {
         val window = activity?.window
         if (window != null) {
-            window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
-            val controller = WindowCompat.getInsetsController(window, window.decorView)
-            controller.systemBarsBehavior =
-                WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
-            controller.hide(WindowInsetsCompat.Type.systemBars())
+            runCatching {
+                window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+                val controller = WindowCompat.getInsetsController(window, window.decorView)
+                controller.systemBarsBehavior =
+                    WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+                controller.hide(WindowInsetsCompat.Type.systemBars())
+            }
             onDispose {
-                window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
-                controller.show(WindowInsetsCompat.Type.systemBars())
+                runCatching {
+                    window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+                    WindowCompat.getInsetsController(window, window.decorView)
+                        .show(WindowInsetsCompat.Type.systemBars())
+                }
             }
         } else {
             onDispose {}
@@ -325,6 +363,23 @@ fun PlayerScreen(
         webTouchPassthrough = false
     }
 
+    // Sync playback speed to embed JS player when speed or hold-2x changes
+    LaunchedEffect(state.effectivePlaybackSpeed, state.currentSource) {
+        if (state.currentSource is PlaybackSource.EmbedOnly) {
+            embedController.setPlaybackSpeed(state.effectivePlaybackSpeed)
+        }
+    }
+
+    // Ensure hold-2x boost resets if screen disposes or modal opens
+    DisposableEffect(Unit) {
+        onDispose { viewModel.setHoldSpeed2x(false) }
+    }
+    LaunchedEffect(activeModal) {
+        if (activeModal != null) {
+            viewModel.setHoldSpeed2x(false)
+        }
+    }
+
     val showFloatingSkip = !controlsVisible &&
         !isInPipMode &&
         isPlayableSource &&
@@ -347,68 +402,55 @@ fun PlayerScreen(
         }
     }
 
-    val latestState by rememberUpdatedState(state)
-    val latestControlsVisible by rememberUpdatedState(controlsVisible)
-    val latestActiveModal by rememberUpdatedState(activeModal)
-    val latestDispatchTogglePlayPause by rememberUpdatedState(::dispatchTogglePlayPause)
-    val latestDispatchSeekBy by rememberUpdatedState(::dispatchSeekBy)
-    val latestDispatchSkipIntro by rememberUpdatedState(::dispatchSkipIntro)
-    val latestDispatchSkipAd by rememberUpdatedState(::dispatchSkipAd)
-    val latestShowFeedback by rememberUpdatedState(::showActionFeedback)
-
-    // Activity-level remote key hook ensures D-pad/OK/Menu/Media/CH keys always work cleanly on TV Box
-    // even when WebView or overlay transitions temporarily detach Compose focus.
-    DisposableEffect(activity) {
-        val mainActivity = activity as? MainActivity
-        mainActivity?.setPlayerKeyHandler { native ->
-            if (native.action != KeyEvent.ACTION_DOWN) return@setPlayerKeyHandler false
-            val curState = latestState
-            val overlayOpen = latestControlsVisible
-            val modalOpen = latestActiveModal != null
+    val latestKeyHandler by rememberUpdatedState<(KeyEvent) -> Boolean> { native ->
+        if (native.action != KeyEvent.ACTION_DOWN) {
+            false
+        } else {
+            val modalOpen = activeModal != null
             when (native.keyCode) {
                 KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE -> {
-                    latestDispatchTogglePlayPause()
+                    dispatchTogglePlayPause()
                     webTouchPassthrough = false
                     controlsVisible = true
                     interactionNonce++
                     true
                 }
                 KeyEvent.KEYCODE_MEDIA_PLAY -> {
-                    if (!curState.isPlaying) latestDispatchTogglePlayPause()
+                    if (!state.isPlaying) dispatchTogglePlayPause()
                     webTouchPassthrough = false
                     controlsVisible = true
                     interactionNonce++
                     true
                 }
                 KeyEvent.KEYCODE_MEDIA_PAUSE -> {
-                    if (curState.isPlaying) latestDispatchTogglePlayPause()
+                    if (state.isPlaying) dispatchTogglePlayPause()
                     webTouchPassthrough = false
                     controlsVisible = true
                     interactionNonce++
                     true
                 }
                 KeyEvent.KEYCODE_MEDIA_FAST_FORWARD -> {
-                    latestDispatchSeekBy(30_000L, true)
+                    dispatchSeekBy(30_000L, true)
                     interactionNonce++
                     true
                 }
                 KeyEvent.KEYCODE_MEDIA_REWIND -> {
-                    latestDispatchSeekBy(-30_000L, true)
+                    dispatchSeekBy(-30_000L, true)
                     interactionNonce++
                     true
                 }
                 KeyEvent.KEYCODE_MEDIA_NEXT, KeyEvent.KEYCODE_CHANNEL_UP -> {
-                    if (!modalOpen && curState.hasNextEpisode) {
+                    if (!modalOpen && state.hasNextEpisode) {
                         viewModel.playNextEpisode()
-                        latestShowFeedback("Chuyển tập tiếp theo", true)
+                        showActionFeedback("Chuyển tập tiếp theo", true)
                         interactionNonce++
                         true
                     } else false
                 }
                 KeyEvent.KEYCODE_MEDIA_PREVIOUS, KeyEvent.KEYCODE_CHANNEL_DOWN -> {
-                    if (!modalOpen && curState.hasPreviousEpisode) {
+                    if (!modalOpen && state.hasPreviousEpisode) {
                         viewModel.playPreviousEpisode()
-                        latestShowFeedback("Chuyển tập trước", true)
+                        showActionFeedback("Chuyển tập trước", true)
                         interactionNonce++
                         true
                     } else false
@@ -416,31 +458,31 @@ fun PlayerScreen(
                 KeyEvent.KEYCODE_MENU, KeyEvent.KEYCODE_INFO -> {
                     if (!modalOpen) {
                         webTouchPassthrough = false
-                        controlsVisible = !overlayOpen
+                        controlsVisible = !controlsVisible
                         interactionNonce++
                         true
                     } else false
                 }
                 KeyEvent.KEYCODE_DPAD_RIGHT -> {
-                    if (!overlayOpen && !modalOpen) {
-                        latestDispatchSeekBy(10_000L, true)
+                    if (!controlsVisible && !modalOpen) {
+                        dispatchSeekBy(10_000L, true)
                         interactionNonce++
                         true
                     } else false
                 }
                 KeyEvent.KEYCODE_DPAD_LEFT -> {
-                    if (!overlayOpen && !modalOpen) {
-                        latestDispatchSeekBy(-10_000L, true)
+                    if (!controlsVisible && !modalOpen) {
+                        dispatchSeekBy(-10_000L, true)
                         interactionNonce++
                         true
                     } else false
                 }
                 KeyEvent.KEYCODE_DPAD_CENTER,
                 KeyEvent.KEYCODE_ENTER -> {
-                    if (!overlayOpen && !modalOpen) {
+                    if (!controlsVisible && !modalOpen) {
                         when {
-                            curState.canSkipEmbedAd -> latestDispatchSkipAd()
-                            curState.showSkipIntroButton -> latestDispatchSkipIntro(false)
+                            state.canSkipEmbedAd -> dispatchSkipAd()
+                            state.showSkipIntroButton -> dispatchSkipIntro(false)
                             else -> {
                                 webTouchPassthrough = false
                                 controlsVisible = true
@@ -452,7 +494,7 @@ fun PlayerScreen(
                 }
                 KeyEvent.KEYCODE_DPAD_UP,
                 KeyEvent.KEYCODE_DPAD_DOWN -> {
-                    if (!overlayOpen && !modalOpen) {
+                    if (!controlsVisible && !modalOpen) {
                         webTouchPassthrough = false
                         controlsVisible = true
                         interactionNonce++
@@ -462,6 +504,13 @@ fun PlayerScreen(
                 else -> false
             }
         }
+    }
+
+    // Activity-level remote key hook ensures D-pad/OK/Menu/Media/CH keys always work cleanly on TV Box
+    // even when WebView or overlay transitions temporarily detach Compose focus.
+    DisposableEffect(activity) {
+        val mainActivity = activity as? MainActivity
+        mainActivity?.setPlayerKeyHandler { latestKeyHandler(it) }
         onDispose {
             mainActivity?.setPlayerKeyHandler(null)
         }
@@ -533,41 +582,40 @@ fun PlayerScreen(
                     else -> false
                 }
             }
-            .clickable(
-                interactionSource = remember { MutableInteractionSource() },
-                indication = null
-            ) {
-                if (!isInPipMode) {
-                    controlsVisible = !controlsVisible
-                    interactionNonce++
-                }
-            }
     ) {
         when (val source = state.currentSource) {
             is PlaybackSource.DirectStream -> {
-                AndroidView(
-                    factory = { ctx ->
-                        PlayerView(ctx).apply {
-                            useController = false
-                            keepScreenOn = true
-                            player = viewModel.playerManager.exoPlayer
-                        }
-                    },
-                    update = { pv ->
-                        if (pv.player !== viewModel.playerManager.exoPlayer) {
-                            pv.player = viewModel.playerManager.exoPlayer
-                        }
-                    },
-                    modifier = Modifier.fillMaxSize()
-                )
+                val exo = viewModel.getExoPlayerOrNull()
+                val subtitleStyle = state.subtitleStyle
+                if (exo != null) {
+                    AndroidView(
+                        factory = { ctx ->
+                            createConfiguredPlayerView(ctx, exo, subtitleStyle)
+                        },
+                        update = { pv ->
+                            if (pv.player !== exo) {
+                                pv.player = exo
+                            }
+                            applySubtitleStyle(pv, subtitleStyle)
+                        },
+                        modifier = Modifier.fillMaxSize()
+                    )
+                }
             }
 
             is PlaybackSource.EmbedOnly -> {
+                LaunchedEffect(state.embedStepDownNonce) {
+                    if (state.embedStepDownNonce > 0) {
+                        embedController.stepDownQuality()
+                    }
+                }
+
                 EmbedWebPlayer(
                     embedUrl = source.embedUrl,
                     reloadNonce = embedReloadNonce + state.embedReloadTrigger,
                     resumePositionMs = state.embedResumePositionMs,
                     controller = embedController,
+                    maxQualityHeight = state.effectiveEmbedMaxHeight,
                     onStateUpdate = { embedState ->
                         viewModel.onEmbedPlaybackState(embedState)
                     },
@@ -596,7 +644,7 @@ fun PlayerScreen(
                                 color = BusMovieColors.TextPrimary,
                                 style = MaterialTheme.typography.bodyLarge
                             )
-                            Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                            Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                                 Button(
                                     onClick = {
                                         viewModel.onEmbedError(null)
@@ -608,6 +656,25 @@ fun PlayerScreen(
                                     ),
                                     modifier = Modifier.focusRequester(embedErrorRetryFocusRequester)
                                 ) { Text("Thử tải lại") }
+                                OutlinedButton(
+                                    onClick = {
+                                        val launched = runCatching {
+                                            val intent = Intent(Intent.ACTION_VIEW, Uri.parse(source.embedUrl))
+                                                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                                            context.startActivity(intent)
+                                        }.isSuccess
+                                        if (!launched) {
+                                            showActionFeedback("Thiết bị chưa cài trình duyệt web")
+                                        }
+                                    },
+                                    border = BorderStroke(1.dp, BusMovieColors.BrandCyan),
+                                    colors = ButtonDefaults.outlinedButtonColors(
+                                        containerColor = BusMovieColors.SurfaceElevated,
+                                        contentColor = BusMovieColors.BrandCyan
+                                    )
+                                ) {
+                                    Text("Mở trình duyệt")
+                                }
                                 OutlinedButton(
                                     onClick = { activeModal = PlayerModal.SERVERS },
                                     border = BorderStroke(1.dp, BusMovieColors.Outline),
@@ -636,7 +703,7 @@ fun PlayerScreen(
             }
 
             PlaybackSource.Unavailable -> {
-                if (!state.isLoadingMovie) {
+                if (!state.isLoadingMovie && !state.isResolvingStream) {
                     SourceNoticeView(
                         title = "Tập phim chưa có nguồn phát",
                         description = "Tập này hiện chưa có liên kết phát từ API VSMOV. Bạn có thể chọn tập khác hoặc đổi server.",
@@ -651,32 +718,73 @@ fun PlayerScreen(
             }
         }
 
-        if (state.isLoadingMovie || (state.isBuffering && state.currentSource is PlaybackSource.DirectStream)) {
-            CircularProgressIndicator(
-                color = BusMovieColors.BrandCyan,
-                modifier = Modifier.align(Alignment.Center)
-            )
+        if (state.isLoadingMovie || state.isResolvingStream || (state.isBuffering && isPlayableSource)) {
+            Column(
+                modifier = Modifier.align(Alignment.Center),
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                CircularProgressIndicator(color = BusMovieColors.BrandCyan)
+                if (!state.isLoadingMovie && !state.isResolvingStream && state.isBuffering && !isInPipMode) {
+                    Surface(
+                        color = BusMovieColors.GlassSurface,
+                        shape = RoundedCornerShape(16.dp),
+                        border = BorderStroke(1.dp, BusMovieColors.Outline)
+                    ) {
+                        Text(
+                            text = "Đang đệm · ${NetworkSpeedFormatter.formatBytesPerSec(state.liveDownloadBytesPerSec)}",
+                            color = BusMovieColors.TextPrimary,
+                            fontSize = 12.sp,
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp)
+                        )
+                    }
+                }
+            }
         }
 
-        // Touch catcher above WebView / PlayerView so tapping anywhere on screen always reopens
-        // hidden controls (Server, Tập, Tua, Quay lại) on touch devices.
-        if (!controlsVisible &&
-            !isInPipMode &&
+        // Unified touch/mouse gesture layer above Video (and behind Controls/Modals):
+        // - Single tap: toggle controls HUD
+        // - Quick double tap (left/right): seek ±10s; center: toggle play/pause
+        // - Double tap & hold: 2x speed while held, restore on release (YouTube style)
+        if (!isInPipMode &&
             isPlayableSource &&
             activeModal == null &&
             state.fatalError == null &&
             state.embedError == null
         ) {
             if (!webTouchPassthrough) {
+                val latestSingleTap by rememberUpdatedState {
+                    controlsVisible = !controlsVisible
+                    interactionNonce++
+                }
+                val latestQuickDoubleTap by rememberUpdatedState { pos: Offset, viewSize: IntSize ->
+                    val w = viewSize.width.coerceAtLeast(1)
+                    when {
+                        pos.x < w * 0.4f -> dispatchSeekBy(-10_000L, showHudFeedback = true)
+                        pos.x > w * 0.6f -> dispatchSeekBy(10_000L, showHudFeedback = true)
+                        else -> dispatchTogglePlayPause()
+                    }
+                    interactionNonce++
+                }
+                val latestHold2xStart by rememberUpdatedState {
+                    controlsVisible = false
+                    viewModel.setHoldSpeed2x(true)
+                    interactionNonce++
+                }
+                val latestHold2xEnd by rememberUpdatedState {
+                    viewModel.setHoldSpeed2x(false)
+                    interactionNonce++
+                }
                 Box(
                     modifier = Modifier
                         .fillMaxSize()
-                        .clickable(
-                            interactionSource = remember { MutableInteractionSource() },
-                            indication = null
-                        ) {
-                            controlsVisible = true
-                            interactionNonce++
+                        .pointerInput(Unit) {
+                            detectYoutubeTouchGestures(
+                                onSingleTap = { latestSingleTap() },
+                                onQuickDoubleTap = { pos, size -> latestQuickDoubleTap(pos, size) },
+                                onHold2xStart = { latestHold2xStart() },
+                                onHold2xEnd = { latestHold2xEnd() }
+                            )
                         }
                 )
             } else {
@@ -726,29 +834,59 @@ fun PlayerScreen(
         }
 
         // Transient remote seek / skip HUD feedback
-        feedbackBannerText?.let { feedback ->
-            if (!isInPipMode) {
-                Surface(
-                    color = BusMovieColors.GlassSurface,
-                    shape = RoundedCornerShape(10.dp),
-                    border = BorderStroke(1.dp, BusMovieColors.BrandCyan.copy(alpha = 0.7f)),
-                    modifier = Modifier
-                        .align(Alignment.TopCenter)
-                        .padding(
-                            top = if (state.statusBanner != null) {
-                                if (isTvMode) 74.dp else 64.dp
-                            } else {
-                                if (isTvMode) 28.dp else 18.dp
-                            }
-                        )
+        if (state.isHoldSpeed2x && !isInPipMode) {
+            Surface(
+                color = BusMovieColors.GlassSurface,
+                shape = RoundedCornerShape(20.dp),
+                border = BorderStroke(1.5.dp, BusMovieColors.BrandCyan),
+                modifier = Modifier
+                    .align(Alignment.TopCenter)
+                    .padding(top = if (isTvMode) 30.dp else 20.dp)
+            ) {
+                Row(
+                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
                 ) {
+                    Icon(
+                        imageVector = Icons.Default.FastForward,
+                        contentDescription = null,
+                        tint = BusMovieColors.BrandCyan,
+                        modifier = Modifier.size(18.dp)
+                    )
                     Text(
-                        text = feedback,
+                        text = "Tốc độ 2x",
                         color = Color.White,
                         fontSize = if (isTvMode) 15.sp else 13.sp,
-                        fontWeight = FontWeight.Bold,
-                        modifier = Modifier.padding(horizontal = 16.dp, vertical = 9.dp)
+                        fontWeight = FontWeight.Bold
                     )
+                }
+            }
+        } else {
+            feedbackBannerText?.let { feedback ->
+                if (!isInPipMode) {
+                    Surface(
+                        color = BusMovieColors.GlassSurface,
+                        shape = RoundedCornerShape(10.dp),
+                        border = BorderStroke(1.dp, BusMovieColors.BrandCyan.copy(alpha = 0.7f)),
+                        modifier = Modifier
+                            .align(Alignment.TopCenter)
+                            .padding(
+                                top = if (state.statusBanner != null) {
+                                    if (isTvMode) 74.dp else 64.dp
+                                } else {
+                                    if (isTvMode) 28.dp else 18.dp
+                                }
+                            )
+                    ) {
+                        Text(
+                            text = feedback,
+                            color = Color.White,
+                            fontSize = if (isTvMode) 15.sp else 13.sp,
+                            fontWeight = FontWeight.Bold,
+                            modifier = Modifier.padding(horizontal = 16.dp, vertical = 9.dp)
+                        )
+                    }
                 }
             }
         }
@@ -975,20 +1113,40 @@ fun PlayerScreen(
                                     fontWeight = FontWeight.Bold,
                                     fontSize = if (isTvMode) 19.sp else 16.sp
                                 )
-                                val netBadge = state.networkState.transport.label
+                                val speedBadge = state.liveDownloadBytesPerSec
+                                    .takeIf { it > 0L }
+                                    ?.let { NetworkSpeedFormatter.formatBytesPerSec(it) }
+                                val bufferBadge = (state.bufferedAheadMs / 1000L)
+                                    .takeIf { it >= 1L }
+                                    ?.let { "Đệm ${it}s" }
+                                val netBadge = if (state.networkState.isConnected) {
+                                    "${state.networkState.transport.label} (${state.networkHealth.label})"
+                                } else {
+                                    state.networkState.transport.label
+                                }
                                 val resBadge = when {
                                     isDirectStream && diagnostics.streamHeight > 0 -> "${diagnostics.streamHeight}p"
                                     !isDirectStream && state.embedVideoHeight > 0 -> "${state.embedVideoHeight}p"
                                     else -> null
+                                }
+                                val subtitleColor = when (state.networkHealth) {
+                                    NetworkHealthLevel.GOOD -> BusMovieColors.BrandCyan
+                                    NetworkHealthLevel.MODERATE -> BusMovieColors.AccentGold
+                                    NetworkHealthLevel.SLOW, NetworkHealthLevel.OFFLINE -> BusMovieColors.ErrorRed
                                 }
                                 Text(
                                     text = listOfNotNull(
                                         state.currentEpisode?.name,
                                         state.currentServer?.serverName,
                                         resBadge,
+                                        state.effectivePlaybackSpeed
+                                            .takeIf { it != PlaybackSpeedPolicy.NORMAL_SPEED }
+                                            ?.let { PlaybackSpeedPolicy.formatLabel(it) },
+                                        speedBadge,
+                                        bufferBadge,
                                         netBadge
                                     ).joinToString(" · "),
-                                    color = if (state.networkState.isConnected) BusMovieColors.BrandCyan else BusMovieColors.ErrorRed,
+                                    color = subtitleColor,
                                     fontSize = 13.sp
                                 )
                             }
@@ -1108,12 +1266,14 @@ fun PlayerScreen(
                         )
                         Spacer(Modifier.width(12.dp))
 
-                        Row(
-                            modifier = Modifier
-                                .weight(1f)
-                                .horizontalScroll(rememberScrollState()),
-                            horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End)
+                        Box(
+                            modifier = Modifier.weight(1f),
+                            contentAlignment = Alignment.CenterEnd
                         ) {
+                            Row(
+                                modifier = Modifier.horizontalScroll(rememberScrollState()),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
                             if (state.canSkipEmbedAd) {
                                 ControlPillButton(
                                     icon = Icons.Default.FastForward,
@@ -1169,6 +1329,22 @@ fun PlayerScreen(
                                     }
                                 )
                             } else {
+                                if (state.embedQualities.size > 1) {
+                                    val activeLevel = state.embedQualities.firstOrNull { it.index == state.embedCurrentQualityIndex }
+                                    val qLabel = when {
+                                        activeLevel == null -> if (state.embedVideoHeight > 0) "${state.embedVideoHeight}p" else "Chất lượng"
+                                        activeLevel.height <= 0 && state.embedVideoHeight > 0 -> "${activeLevel.label} (${state.embedVideoHeight}p)"
+                                        else -> activeLevel.label
+                                    }
+                                    ControlPillButton(
+                                        icon = Icons.Default.HighQuality,
+                                        label = qLabel,
+                                        onClick = {
+                                            interactionNonce++
+                                            activeModal = PlayerModal.QUALITY
+                                        }
+                                    )
+                                }
                                 ControlPillButton(
                                     icon = Icons.Default.Refresh,
                                     label = "Tải lại",
@@ -1188,6 +1364,19 @@ fun PlayerScreen(
                                     )
                                 }
                             }
+                            ControlPillButton(
+                                icon = Icons.Default.Speed,
+                                label = if (state.playbackSpeed == PlaybackSpeedPolicy.NORMAL_SPEED) {
+                                    "Tốc độ"
+                                } else {
+                                    PlaybackSpeedPolicy.formatLabel(state.playbackSpeed)
+                                },
+                                highlighted = state.playbackSpeed != PlaybackSpeedPolicy.NORMAL_SPEED,
+                                onClick = {
+                                    interactionNonce++
+                                    activeModal = PlayerModal.SPEED
+                                }
+                            )
                             ControlPillButton(
                                 icon = Icons.Default.Dns,
                                 label = "Server",
@@ -1215,6 +1404,7 @@ fun PlayerScreen(
                                 )
                             }
                         }
+                        }
                     }
                     if (isTvMode) {
                         Spacer(Modifier.height(6.dp))
@@ -1231,11 +1421,18 @@ fun PlayerScreen(
     }
 
     activeModal?.let { modal ->
-        PlayerSelectionDialog(
-            modal = modal,
-            viewModel = viewModel,
-            onDismiss = { activeModal = null }
-        )
+        androidx.compose.runtime.key(modal) {
+            PlayerSelectionDialog(
+                modal = modal,
+                viewModel = viewModel,
+                onEmbedQualitySelected = { index ->
+                    embedController.selectQuality(index)
+                    viewModel.onEmbedManualQualitySelected(index)
+                },
+                onOpenSubtitleStyle = { activeModal = PlayerModal.SUBTITLE_STYLE },
+                onDismiss = { activeModal = null }
+            )
+        }
     }
 }
 
@@ -1437,56 +1634,184 @@ private fun SourceNoticeView(
     }
 }
 
+@androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
+private fun createConfiguredPlayerView(
+    context: android.content.Context,
+    exoPlayer: androidx.media3.exoplayer.ExoPlayer,
+    subtitleStyle: SubtitleStylePreferences
+): PlayerView = PlayerView(context).apply {
+    useController = false
+    keepScreenOn = true
+    player = exoPlayer
+    subtitleView?.addOnLayoutChangeListener { view, _, top, _, bottom, _, oldTop, _, oldBottom ->
+        if ((bottom - top) != (oldBottom - oldTop)) {
+            val pos = view.tag as? SubtitleVerticalPosition
+            if (pos != null) {
+                applySubtitleVerticalPadding(this, pos)
+            }
+        }
+    }
+    applySubtitleStyle(this, subtitleStyle)
+}
+
+@androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
+private fun applySubtitleStyle(playerView: PlayerView, style: SubtitleStylePreferences) {
+    val subtitleView = playerView.subtitleView ?: return
+    val edgeType = when (style.edgeStyle) {
+        SubtitleEdgeStyle.DROP_SHADOW -> CaptionStyleCompat.EDGE_TYPE_DROP_SHADOW
+        SubtitleEdgeStyle.OUTLINE -> CaptionStyleCompat.EDGE_TYPE_OUTLINE
+        SubtitleEdgeStyle.NONE -> CaptionStyleCompat.EDGE_TYPE_NONE
+    }
+    subtitleView.setApplyEmbeddedStyles(false)
+    subtitleView.setApplyEmbeddedFontSizes(false)
+    subtitleView.setStyle(
+        CaptionStyleCompat(
+            style.textColor.argb,
+            style.backgroundOpacity.argb,
+            android.graphics.Color.TRANSPARENT,
+            edgeType,
+            android.graphics.Color.BLACK,
+            null
+        )
+    )
+    subtitleView.setFractionalTextSize(
+        SubtitleView.DEFAULT_TEXT_SIZE_FRACTION * style.textSize.scale,
+        true
+    )
+    subtitleView.setBottomPaddingFraction(0f)
+    subtitleView.tag = style.verticalPosition
+    applySubtitleVerticalPadding(playerView, style.verticalPosition)
+}
+
+@androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
+private fun applySubtitleVerticalPadding(playerView: PlayerView, position: SubtitleVerticalPosition) {
+    val subtitleView = playerView.subtitleView ?: return
+    val viewportH = subtitleView.height.takeIf { it > 0 } ?: playerView.height
+    val bottomPadPx = position.computeBottomPaddingPx(viewportH)
+    val inner = subtitleView.getChildAt(0)
+    if (inner != null) {
+        inner.setPadding(inner.paddingLeft, inner.paddingTop, inner.paddingRight, bottomPadPx)
+        inner.invalidate()
+    } else {
+        subtitleView.setPadding(subtitleView.paddingLeft, subtitleView.paddingTop, subtitleView.paddingRight, bottomPadPx)
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun PlayerSelectionDialog(
     modal: PlayerModal,
     viewModel: PlayerViewModel,
+    onEmbedQualitySelected: (Int) -> Unit,
+    onOpenSubtitleStyle: () -> Unit,
     onDismiss: () -> Unit
 ) {
     val state by viewModel.uiState.collectAsState()
     val tracks by viewModel.trackState.collectAsState()
     val firstFocus = remember { FocusRequester() }
     val selectedIndex = when (modal) {
-        PlayerModal.QUALITY -> tracks.qualities.indexOfFirst { it.id == tracks.selectedQualityId }.coerceAtLeast(0)
+        PlayerModal.QUALITY -> if (state.currentSource is PlaybackSource.DirectStream) {
+            tracks.qualities.indexOfFirst { it.id == tracks.selectedQualityId }.coerceAtLeast(0)
+        } else {
+            state.embedQualities.indexOfFirst { it.index == state.embedCurrentQualityIndex }.coerceAtLeast(0)
+        }
+        PlayerModal.SPEED -> PlaybackSpeedPolicy.PRESETS.indexOfFirst {
+            it == PlaybackSpeedPolicy.normalize(state.playbackSpeed)
+        }.coerceAtLeast(1)
         PlayerModal.AUDIO -> tracks.audioTracks.indexOfFirst { it.isSelected }.coerceAtLeast(0)
         PlayerModal.SUBTITLES -> tracks.subtitleTracks.indexOfFirst { it.isSelected }.coerceAtLeast(0)
+        PlayerModal.SUBTITLE_STYLE -> 0
         PlayerModal.SERVERS -> state.serverIndex.coerceAtLeast(0)
         PlayerModal.EPISODES -> state.episodeIndex.coerceAtLeast(0)
     }
-    val listState = rememberLazyListState(initialFirstVisibleItemIndex = selectedIndex)
+    val listState = rememberLazyListState(
+        initialFirstVisibleItemIndex = if (modal == PlayerModal.SPEED || modal == PlayerModal.SUBTITLE_STYLE) 0 else selectedIndex
+    )
 
-    Dialog(onDismissRequest = onDismiss) {
+    Dialog(
+        onDismissRequest = onDismiss,
+        properties = DialogProperties(
+            usePlatformDefaultWidth = modal != PlayerModal.SUBTITLE_STYLE
+        )
+    ) {
         Surface(
             color = BusMovieColors.Surface,
             shape = RoundedCornerShape(14.dp),
-            modifier = Modifier.fillMaxWidth()
+            modifier = if (modal == PlayerModal.SUBTITLE_STYLE) {
+                Modifier
+                    .padding(horizontal = 16.dp, vertical = 12.dp)
+                    .fillMaxWidth(0.76f)
+                    .widthIn(max = 560.dp)
+                    .heightIn(max = 380.dp)
+            } else {
+                Modifier.fillMaxWidth()
+            }
         ) {
             Column(modifier = Modifier.padding(18.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 val title = when (modal) {
                     PlayerModal.QUALITY -> "Chọn chất lượng"
+                    PlayerModal.SPEED -> "Tốc độ phát"
                     PlayerModal.AUDIO -> "Chọn âm thanh"
                     PlayerModal.SUBTITLES -> "Chọn phụ đề"
+                    PlayerModal.SUBTITLE_STYLE -> "Tùy chỉnh phụ đề"
                     PlayerModal.SERVERS -> "Chọn server phát"
                     PlayerModal.EPISODES -> "Chọn tập phim"
                 }
                 Text(title, color = BusMovieColors.TextPrimary, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
 
+                if (modal == PlayerModal.SUBTITLE_STYLE) {
+                    SubtitlePreviewBox(style = state.subtitleStyle, height = 68.dp)
+                }
+
                 LazyColumn(
                     state = listState,
-                    modifier = Modifier.heightIn(max = 300.dp),
+                    modifier = Modifier
+                        .weight(1f, fill = false)
+                        .heightIn(max = 300.dp),
                     contentPadding = PaddingValues(vertical = 4.dp),
-                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                    verticalArrangement = Arrangement.spacedBy(if (modal == PlayerModal.SUBTITLE_STYLE) 10.dp else 6.dp)
                 ) {
                     when (modal) {
                         PlayerModal.QUALITY -> {
-                            items(tracks.qualities.size) { idx ->
-                                val q = tracks.qualities[idx]
+                            if (state.currentSource is PlaybackSource.DirectStream) {
+                                items(tracks.qualities.size) { idx ->
+                                    val q = tracks.qualities[idx]
+                                    ModalOptionRow(
+                                        label = q.label,
+                                        selected = q.id == tracks.selectedQualityId,
+                                        modifier = if (idx == selectedIndex) Modifier.focusRequester(firstFocus) else Modifier,
+                                        onClick = {
+                                            viewModel.selectQuality(q)
+                                            onDismiss()
+                                        }
+                                    )
+                                }
+                            } else {
+                                items(state.embedQualities.size) { idx ->
+                                    val q = state.embedQualities[idx]
+                                    ModalOptionRow(
+                                        label = q.label,
+                                        selected = q.index == state.embedCurrentQualityIndex,
+                                        modifier = if (idx == selectedIndex) Modifier.focusRequester(firstFocus) else Modifier,
+                                        onClick = {
+                                            onEmbedQualitySelected(q.index)
+                                            onDismiss()
+                                        }
+                                    )
+                                }
+                            }
+                        }
+
+                        PlayerModal.SPEED -> {
+                            items(PlaybackSpeedPolicy.PRESETS.size) { idx ->
+                                val spd = PlaybackSpeedPolicy.PRESETS[idx]
+                                val isCurrent = PlaybackSpeedPolicy.normalize(state.playbackSpeed) == spd
                                 ModalOptionRow(
-                                    label = q.label,
-                                    selected = q.id == tracks.selectedQualityId,
+                                    label = PlaybackSpeedPolicy.formatOptionLabel(spd),
+                                    selected = isCurrent,
                                     modifier = if (idx == selectedIndex) Modifier.focusRequester(firstFocus) else Modifier,
                                     onClick = {
-                                        viewModel.selectQuality(q)
+                                        viewModel.setPlaybackSpeed(spd)
                                         onDismiss()
                                     }
                                 )
@@ -1520,6 +1845,86 @@ private fun PlayerSelectionDialog(
                                         onDismiss()
                                     }
                                 )
+                            }
+                            if (tracks.subtitleTracks.size <= 1) {
+                                item {
+                                    Text(
+                                        text = "Phim này hiện không có phụ đề rời (có thể là bản Lồng tiếng, Thuyết minh hoặc phụ đề gắn cứng vào video).",
+                                        color = BusMovieColors.TextSecondary,
+                                        style = MaterialTheme.typography.bodySmall,
+                                        modifier = Modifier.padding(top = 4.dp)
+                                    )
+                                }
+                            }
+                        }
+
+                        PlayerModal.SUBTITLE_STYLE -> {
+                            item {
+                                Text("Cỡ chữ", color = BusMovieColors.BrandCyan, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                                Spacer(Modifier.height(4.dp))
+                                FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                    SubtitleTextSize.entries.forEachIndexed { idx, opt ->
+                                        FocusableStyleOptionChip(
+                                            label = opt.label,
+                                            selected = state.subtitleStyle.textSize == opt,
+                                            modifier = if (idx == 0) Modifier.focusRequester(firstFocus) else Modifier,
+                                            onClick = { viewModel.setSubtitleTextSize(opt) }
+                                        )
+                                    }
+                                }
+                            }
+                            item {
+                                Text("Màu chữ", color = BusMovieColors.BrandCyan, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                                Spacer(Modifier.height(4.dp))
+                                FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                    SubtitleTextColor.entries.forEach { opt ->
+                                        FocusableStyleOptionChip(
+                                            label = opt.label,
+                                            selected = state.subtitleStyle.textColor == opt,
+                                            swatchColor = Color(opt.argb),
+                                            onClick = { viewModel.setSubtitleTextColor(opt) }
+                                        )
+                                    }
+                                }
+                            }
+                            item {
+                                Text("Nền phụ đề", color = BusMovieColors.BrandCyan, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                                Spacer(Modifier.height(4.dp))
+                                FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                    SubtitleBackgroundOpacity.entries.forEach { opt ->
+                                        FocusableStyleOptionChip(
+                                            label = opt.label,
+                                            selected = state.subtitleStyle.backgroundOpacity == opt,
+                                            onClick = { viewModel.setSubtitleBackgroundOpacity(opt) }
+                                        )
+                                    }
+                                }
+                            }
+                            item {
+                                Text("Viền & Đổ bóng", color = BusMovieColors.BrandCyan, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                                Spacer(Modifier.height(4.dp))
+                                FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                    SubtitleEdgeStyle.entries.forEach { opt ->
+                                        FocusableStyleOptionChip(
+                                            label = opt.label,
+                                            selected = state.subtitleStyle.edgeStyle == opt,
+                                            onClick = { viewModel.setSubtitleEdgeStyle(opt) }
+                                        )
+                                    }
+                                }
+                            }
+                            item {
+                                Text("Vị trí dọc", color = BusMovieColors.BrandCyan, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                                Spacer(Modifier.height(4.dp))
+                                FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                    SubtitleVerticalPosition.entries.forEach { opt ->
+                                        FocusableStyleOptionChip(
+                                            label = opt.label,
+                                            selected = state.subtitleStyle.verticalPosition == opt,
+                                            onClick = { viewModel.setSubtitleVerticalPosition(opt) }
+                                        )
+                                    }
+                                }
                             }
                         }
 
@@ -1564,21 +1969,104 @@ private fun PlayerSelectionDialog(
                     }
                 }
 
-                OutlinedButton(
-                    onClick = onDismiss,
-                    border = BorderStroke(1.dp, BusMovieColors.Outline),
-                    colors = ButtonDefaults.outlinedButtonColors(
-                        containerColor = BusMovieColors.SurfaceElevated,
-                        contentColor = BusMovieColors.TextPrimary
-                    ),
-                    modifier = Modifier.align(Alignment.End)
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
                 ) {
-                    Text("Đóng")
+                    when (modal) {
+                        PlayerModal.SUBTITLES -> {
+                            OutlinedButton(
+                                onClick = onOpenSubtitleStyle,
+                                border = BorderStroke(1.dp, BusMovieColors.BrandCyan),
+                                colors = ButtonDefaults.outlinedButtonColors(
+                                    containerColor = BusMovieColors.SurfaceElevated,
+                                    contentColor = BusMovieColors.BrandCyan
+                                )
+                            ) {
+                                Text("Tùy chỉnh kiểu phụ đề")
+                            }
+                        }
+                        PlayerModal.SUBTITLE_STYLE -> {
+                            OutlinedButton(
+                                onClick = { viewModel.resetSubtitleStyle() },
+                                border = BorderStroke(1.dp, BusMovieColors.Outline),
+                                colors = ButtonDefaults.outlinedButtonColors(
+                                    containerColor = BusMovieColors.SurfaceElevated,
+                                    contentColor = BusMovieColors.TextPrimary
+                                )
+                            ) {
+                                Text("Mặc định")
+                            }
+                        }
+                        else -> Spacer(Modifier.width(1.dp))
+                    }
+                    OutlinedButton(
+                        onClick = onDismiss,
+                        border = BorderStroke(1.dp, BusMovieColors.Outline),
+                        colors = ButtonDefaults.outlinedButtonColors(
+                            containerColor = BusMovieColors.SurfaceElevated,
+                            contentColor = BusMovieColors.TextPrimary
+                        )
+                    ) {
+                        Text(if (modal == PlayerModal.SUBTITLE_STYLE) "Xong" else "Đóng")
+                    }
                 }
             }
         }
-        LaunchedEffect(Unit) {
+        LaunchedEffect(modal) {
             runCatching { firstFocus.requestFocus() }
+        }
+    }
+}
+
+@Composable
+private fun FocusableStyleOptionChip(
+    label: String,
+    selected: Boolean,
+    swatchColor: Color? = null,
+    modifier: Modifier = Modifier,
+    onClick: () -> Unit
+) {
+    var focused by remember { mutableStateOf(false) }
+    Surface(
+        onClick = onClick,
+        shape = RoundedCornerShape(8.dp),
+        color = when {
+            focused -> BusMovieColors.SurfaceFocus
+            selected -> BusMovieColors.Primary.copy(alpha = 0.30f)
+            else -> BusMovieColors.SurfaceElevated
+        },
+        border = BorderStroke(
+            width = if (focused) 2.dp else 1.dp,
+            color = when {
+                focused -> BusMovieColors.FocusBorder
+                selected -> BusMovieColors.BrandCyan
+                else -> BusMovieColors.Outline
+            }
+        ),
+        modifier = modifier.onFocusChanged { focused = it.isFocused }
+    ) {
+        Row(
+            modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(6.dp)
+        ) {
+            if (swatchColor != null) {
+                Box(
+                    modifier = Modifier
+                        .size(10.dp)
+                        .clip(CircleShape)
+                        .background(swatchColor)
+                        .border(1.dp, Color.Black.copy(alpha = 0.4f), CircleShape)
+                )
+            }
+            Text(
+                text = label,
+                color = BusMovieColors.TextPrimary,
+                fontSize = 12.sp,
+                fontWeight = if (selected) FontWeight.Bold else FontWeight.Normal
+            )
         }
     }
 }
@@ -1609,5 +2097,104 @@ private fun ModalOptionRow(
             color = BusMovieColors.TextPrimary,
             modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp)
         )
+    }
+}
+
+private suspend fun PointerInputScope.detectYoutubeTouchGestures(
+    doubleTapTimeoutMs: Long = 260L,
+    holdDelayMs: Long = 180L,
+    onSingleTap: () -> Unit,
+    onQuickDoubleTap: (Offset, IntSize) -> Unit,
+    onHold2xStart: () -> Unit,
+    onHold2xEnd: () -> Unit
+) {
+    val touchSlop = viewConfiguration.touchSlop
+    val doubleTapSlopPx = touchSlop * 10f
+    awaitEachGesture {
+        val firstDown = awaitFirstDown(requireUnconsumed = false)
+        if (firstDown.isConsumed) return@awaitEachGesture
+        val firstDownPos = firstDown.position
+        val firstDownTime = firstDown.uptimeMillis
+
+        var firstUpTime = -1L
+        var firstUpPos = firstDownPos
+        var dragged = false
+        var gotFirstUp = false
+        withTimeoutOrNull<Unit>(320L) {
+            while (true) {
+                val ev = awaitPointerEvent(PointerEventPass.Main)
+                val ch = ev.changes.firstOrNull { it.id == firstDown.id } ?: continue
+                if (ch.isConsumed || (ch.position - firstDownPos).getDistance() > touchSlop) {
+                    dragged = true
+                    return@withTimeoutOrNull
+                }
+                if (ch.changedToUpIgnoreConsumed()) {
+                    firstUpTime = ch.uptimeMillis
+                    firstUpPos = ch.position
+                    gotFirstUp = true
+                    return@withTimeoutOrNull
+                }
+                if (!ch.pressed) return@withTimeoutOrNull
+            }
+        }
+
+        if (!gotFirstUp || dragged || firstUpTime < firstDownTime) {
+            return@awaitEachGesture
+        }
+
+        var secondDownId: PointerId? = null
+        var secondDownPos = firstUpPos
+        withTimeoutOrNull<Unit>(doubleTapTimeoutMs) {
+            while (true) {
+                val ev = awaitPointerEvent(PointerEventPass.Main)
+                val down = ev.changes.firstOrNull { it.changedToDown() && !it.isConsumed }
+                if (down != null) {
+                    if ((down.position - firstUpPos).getDistance() <= doubleTapSlopPx) {
+                        secondDownId = down.id
+                        secondDownPos = down.position
+                    }
+                    return@withTimeoutOrNull
+                }
+            }
+        }
+
+        val targetId = secondDownId
+        if (targetId == null) {
+            onSingleTap()
+            return@awaitEachGesture
+        }
+
+        var holdActivated = false
+        try {
+            var releasedEarly = false
+            withTimeoutOrNull<Unit>(holdDelayMs) {
+                while (true) {
+                    val ev = awaitPointerEvent(PointerEventPass.Main)
+                    val ch = ev.changes.firstOrNull { it.id == targetId } ?: continue
+                    if (ch.changedToUpIgnoreConsumed() || !ch.pressed) {
+                        releasedEarly = true
+                        return@withTimeoutOrNull
+                    }
+                }
+            }
+
+            if (releasedEarly) {
+                onQuickDoubleTap(secondDownPos, size)
+            } else {
+                holdActivated = true
+                onHold2xStart()
+                while (true) {
+                    val ev = awaitPointerEvent(PointerEventPass.Main)
+                    ev.changes.forEach { it.consume() }
+                    if (ev.changes.none { it.pressed }) {
+                        break
+                    }
+                }
+            }
+        } finally {
+            if (holdActivated) {
+                onHold2xEnd()
+            }
+        }
     }
 }

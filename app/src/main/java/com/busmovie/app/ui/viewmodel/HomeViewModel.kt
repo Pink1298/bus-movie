@@ -4,6 +4,7 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
 import com.busmovie.app.core.data.repository.MovieRepository
+import com.busmovie.app.core.model.ActiveSourceInfo
 import com.busmovie.app.core.model.CatalogListKind
 import com.busmovie.app.core.model.FavoriteMovie
 import com.busmovie.app.core.model.MovieSummary
@@ -14,6 +15,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.drop
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
@@ -51,11 +53,19 @@ class HomeViewModel(
         repository.observeFavorites()
             .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
 
+    val activeSource: StateFlow<ActiveSourceInfo> = repository.activeSource
+
     init {
         refresh()
+        viewModelScope.launch {
+            repository.sourceMode.drop(1).collect {
+                refresh()
+            }
+        }
     }
 
     fun refresh() {
+        repository.resetFailoverState()
         refreshJob?.cancel()
         refreshJob = viewModelScope.launch {
             _uiState.update { it.copy(isLoading = true, errorMessage = null) }
@@ -78,7 +88,9 @@ class HomeViewModel(
                 _uiState.update { cur ->
                     cur.copy(
                         isLoading = false,
-                        errorMessage = if (allCoreFailed) (firstError ?: "Không thể tải dữ liệu từ VSMOV") else null,
+                        errorMessage = if (allCoreFailed) {
+                            firstError ?: "Không thể tải dữ liệu phim từ máy chủ. Vui lòng thử lại hoặc đổi nguồn phim trong Cài đặt."
+                        } else null,
                         newUpdates = newRes.getOrNull()?.items?.takeIf { it.isNotEmpty() } ?: cur.newUpdates,
                         singleMovies = singleRes.getOrNull()?.items?.takeIf { it.isNotEmpty() } ?: cur.singleMovies,
                         seriesMovies = seriesRes.getOrNull()?.items?.takeIf { it.isNotEmpty() } ?: cur.seriesMovies

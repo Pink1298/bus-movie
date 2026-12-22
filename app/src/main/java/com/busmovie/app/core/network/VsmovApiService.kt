@@ -16,7 +16,11 @@ interface VsmovApiService {
     suspend fun searchMovies(
         @Query("keyword") keyword: String,
         @Query("page") page: Int = 1,
-        @Query("limit") limit: Int = 20
+        @Query("limit") limit: Int = 20,
+        @Query("category") category: String? = null,
+        @Query("country") country: String? = null,
+        @Query("year") year: Int? = null,
+        @Query("type") type: String? = null
     ): VsmovMovieListResponseDto
 
     @GET("the-loai")
@@ -26,7 +30,10 @@ interface VsmovApiService {
     suspend fun getMoviesByCategory(
         @Path("slug") slug: String,
         @Query("page") page: Int = 1,
-        @Query("limit") limit: Int = 20
+        @Query("limit") limit: Int = 20,
+        @Query("country") country: String? = null,
+        @Query("year") year: Int? = null,
+        @Query("type") type: String? = null
     ): VsmovMovieListResponseDto
 
     @GET("quoc-gia")
@@ -36,7 +43,9 @@ interface VsmovApiService {
     suspend fun getMoviesByCountry(
         @Path("slug") slug: String,
         @Query("page") page: Int = 1,
-        @Query("limit") limit: Int = 20
+        @Query("limit") limit: Int = 20,
+        @Query("year") year: Int? = null,
+        @Query("type") type: String? = null
     ): VsmovMovieListResponseDto
 
     @GET("nam")
@@ -46,7 +55,8 @@ interface VsmovApiService {
     suspend fun getMoviesByYear(
         @Path("year") year: Int,
         @Query("page") page: Int = 1,
-        @Query("limit") limit: Int = 20
+        @Query("limit") limit: Int = 20,
+        @Query("type") type: String? = null
     ): VsmovMovieListResponseDto
 
     @GET("phim/{slug}")

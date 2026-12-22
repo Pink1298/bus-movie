@@ -19,12 +19,14 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
@@ -39,6 +41,9 @@ import com.busmovie.app.BuildConfig
 import com.busmovie.app.R
 import com.busmovie.app.core.data.local.IntroSkipPreset
 import com.busmovie.app.core.model.WatchProgress
+import com.busmovie.app.core.platform.CrashReporter
+import com.busmovie.app.core.update.AppUpdateUiState
+import com.busmovie.app.ui.common.SubtitlePreviewBox
 import com.busmovie.app.ui.common.formatDurationMs
 import com.busmovie.app.ui.theme.BusMovieColors
 import com.busmovie.app.ui.viewmodel.HomeViewModel
@@ -158,8 +163,12 @@ fun TvSettingsScreen(
     viewModel: SettingsViewModel
 ) {
     val prefs by viewModel.preferences.collectAsState()
+    val activeSource by viewModel.activeSource.collectAsState()
+    val updateState by viewModel.updateState.collectAsState()
     val caps = viewModel.capabilities
     val env = viewModel.tvEnvironment
+    val context = LocalContext.current
+    var lastCrash by remember { mutableStateOf(CrashReporter.readLastCrash(context)) }
 
     LazyColumn(
         modifier = Modifier.fillMaxSize(),
@@ -191,6 +200,20 @@ fun TvSettingsScreen(
                 subtitle = "Nhấn OK để chuyển đổi giữa giao diện TV và di động. TV hệ thống: ${if (env.isSystemTv) "Có" else "Không"}.",
                 checked = prefs.forceTvUi,
                 onToggle = { viewModel.setForceTvUi(!prefs.forceTvUi) }
+            )
+        }
+
+        item {
+            val activeLabel = if (activeSource.isFallbackActive) {
+                "Đang dùng dự phòng: ${activeSource.provider.displayName}"
+            } else {
+                "Đang dùng: ${activeSource.provider.displayName}"
+            }
+            TvCycleRow(
+                title = "Nguồn phim (Chính & Dự phòng)",
+                subtitle = "$activeLabel · Nhấn OK để đổi chế độ chuyển nguồn tự động.",
+                value = prefs.movieSourceMode.label,
+                onCycle = { viewModel.cycleMovieSourceMode() }
             )
         }
 
@@ -305,6 +328,102 @@ fun TvSettingsScreen(
         }
 
         item {
+            TvToggleRow(
+                title = "Hiển thị phụ đề mặc định",
+                subtitle = "Tự động bật phụ đề tiếng Việt khi phim có nguồn phụ đề rời.",
+                checked = prefs.subtitlesEnabled,
+                onToggle = { viewModel.setSubtitlesEnabled(!prefs.subtitlesEnabled) }
+            )
+        }
+
+        item {
+            Surface(
+                shape = RoundedCornerShape(14.dp),
+                colors = SurfaceDefaults.colors(containerColor = BusMovieColors.Surface),
+                border = Border(BorderStroke(1.dp, BusMovieColors.Outline)),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text("Xem trước phụ đề", fontSize = 17.sp, fontWeight = FontWeight.SemiBold, color = BusMovieColors.TextPrimary)
+                        TvActionButton("Đặt lại mặc định", selected = false) {
+                            viewModel.resetSubtitleStyle()
+                        }
+                    }
+                    SubtitlePreviewBox(style = prefs.subtitleStyle)
+                }
+            }
+        }
+
+        item {
+            TvCycleRow(
+                title = "Cỡ chữ phụ đề",
+                subtitle = "Nhấn OK để thay đổi kích thước chữ phụ đề.",
+                value = prefs.subtitleStyle.textSize.label,
+                onCycle = { viewModel.cycleSubtitleTextSize() }
+            )
+        }
+
+        item {
+            TvCycleRow(
+                title = "Màu chữ phụ đề",
+                subtitle = "Nhấn OK để đổi màu chữ (Trắng, Vàng, Xanh ngọc, Xanh lá).",
+                value = prefs.subtitleStyle.textColor.label,
+                onCycle = { viewModel.cycleSubtitleTextColor() }
+            )
+        }
+
+        item {
+            TvCycleRow(
+                title = "Nền phụ đề",
+                subtitle = "Nhấn OK để chỉnh độ tối hộp nền phía sau phụ đề.",
+                value = prefs.subtitleStyle.backgroundOpacity.label,
+                onCycle = { viewModel.cycleSubtitleBackgroundOpacity() }
+            )
+        }
+
+        item {
+            TvCycleRow(
+                title = "Viền & Đổ bóng phụ đề",
+                subtitle = "Nhấn OK để đổi kiểu viền giúp chữ nổi bật hơn.",
+                value = prefs.subtitleStyle.edgeStyle.label,
+                onCycle = { viewModel.cycleSubtitleEdgeStyle() }
+            )
+        }
+
+        item {
+            TvCycleRow(
+                title = "Vị trí dọc phụ đề",
+                subtitle = "Nhấn OK để chỉnh khoảng cách phụ đề so với mép dưới màn hình.",
+                value = prefs.subtitleStyle.verticalPosition.label,
+                onCycle = { viewModel.cycleSubtitleVerticalPosition() }
+            )
+        }
+
+        item {
+            val statusLabel = when (val s = updateState) {
+                is AppUpdateUiState.Checking -> "Đang kiểm tra..."
+                is AppUpdateUiState.UpToDate -> "Mới nhất (v${s.currentVersionName})"
+                is AppUpdateUiState.Available -> "Có bản v${s.release.versionName}"
+                is AppUpdateUiState.Downloading -> "Đang tải..."
+                is AppUpdateUiState.NeedsInstallPermission -> "Chờ cấp quyền"
+                is AppUpdateUiState.ReadyToInstall -> "Sẵn sàng cài"
+                is AppUpdateUiState.Error -> if (s.silent) "Kiểm tra ngay" else "Lỗi kết nối"
+                AppUpdateUiState.Idle -> "Kiểm tra ngay"
+            }
+            TvCycleRow(
+                title = "Cập nhật ứng dụng (v${BuildConfig.VERSION_NAME})",
+                subtitle = "Nhấn OK để kiểm tra và tải bản BusMovie mới nhất từ GitHub (không cần chép USB).",
+                value = statusLabel,
+                onCycle = { viewModel.checkForUpdatesManual() }
+            )
+        }
+
+        item {
             Surface(
                 shape = RoundedCornerShape(14.dp),
                 colors = SurfaceDefaults.colors(containerColor = BusMovieColors.Surface),
@@ -320,6 +439,26 @@ fun TvSettingsScreen(
                         fontSize = 14.sp,
                         color = BusMovieColors.BrandCyan
                     )
+                }
+            }
+        }
+
+        lastCrash?.let { crashText ->
+            item {
+                Surface(
+                    shape = RoundedCornerShape(14.dp),
+                    colors = SurfaceDefaults.colors(containerColor = BusMovieColors.Surface),
+                    border = Border(BorderStroke(1.dp, BusMovieColors.ErrorRed)),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Text("Nhật ký lỗi gần nhất", fontSize = 17.sp, fontWeight = FontWeight.SemiBold, color = BusMovieColors.ErrorRed)
+                        Text(crashText, fontSize = 12.sp, color = BusMovieColors.TextSecondary)
+                        TvActionButton("Xóa nhật ký", selected = false) {
+                            CrashReporter.clearLastCrash(context)
+                            lastCrash = null
+                        }
+                    }
                 }
             }
         }
@@ -364,6 +503,49 @@ private fun TvToggleRow(
                 fontSize = 14.sp,
                 fontWeight = FontWeight.Bold,
                 color = if (checked) BusMovieColors.SuccessGreen else BusMovieColors.TextSecondary
+            )
+        }
+    }
+}
+
+@Composable
+private fun TvCycleRow(
+    title: String,
+    subtitle: String,
+    value: String,
+    onCycle: () -> Unit
+) {
+    Surface(
+        onClick = onCycle,
+        shape = ClickableSurfaceDefaults.shape(RoundedCornerShape(14.dp)),
+        colors = ClickableSurfaceDefaults.colors(
+            containerColor = BusMovieColors.SurfaceElevated,
+            focusedContainerColor = BusMovieColors.SurfaceFocus
+        ),
+        border = ClickableSurfaceDefaults.border(
+            border = Border(BorderStroke(1.dp, BusMovieColors.Outline)),
+            focusedBorder = Border(BorderStroke(2.dp, BusMovieColors.FocusBorder))
+        ),
+        modifier = Modifier
+            .fillMaxWidth()
+            .tvTapSupport(onClick = onCycle)
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(16.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween
+        ) {
+            Column(modifier = Modifier.weight(1f).padding(end = 16.dp)) {
+                Text(title, fontSize = 17.sp, fontWeight = FontWeight.SemiBold, color = BusMovieColors.TextPrimary)
+                Text(subtitle, fontSize = 14.sp, color = BusMovieColors.TextSecondary)
+            }
+            Text(
+                text = value,
+                fontSize = 14.sp,
+                fontWeight = FontWeight.Bold,
+                color = BusMovieColors.BrandCyan
             )
         }
     }

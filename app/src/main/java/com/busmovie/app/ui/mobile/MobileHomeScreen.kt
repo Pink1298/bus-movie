@@ -69,6 +69,7 @@ fun MobileHomeScreen(
     val state by viewModel.uiState.collectAsState()
     val continueWatching by viewModel.continueWatching.collectAsState()
     val favorites by viewModel.favorites.collectAsState()
+    val activeSource by viewModel.activeSource.collectAsState()
 
     Column(
         modifier = Modifier
@@ -88,21 +89,46 @@ fun MobileHomeScreen(
                 contentScale = ContentScale.Fit,
                 modifier = Modifier.height(34.dp)
             )
-            Surface(
-                shape = CircleShape,
-                color = BusMovieColors.SurfaceElevated,
-                border = BorderStroke(1.dp, BusMovieColors.Outline)
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
             ) {
-                IconButton(
-                    onClick = { viewModel.refresh() },
-                    modifier = Modifier.size(38.dp)
-                ) {
-                    Icon(
-                        Icons.Default.Refresh,
-                        contentDescription = "Làm mới",
-                        tint = BusMovieColors.TextPrimary,
-                        modifier = Modifier.size(20.dp)
+                Surface(
+                    shape = RoundedCornerShape(14.dp),
+                    color = BusMovieColors.SurfaceElevated,
+                    border = BorderStroke(
+                        1.dp,
+                        if (activeSource.isFallbackActive) BusMovieColors.AccentGold else BusMovieColors.Outline
                     )
+                ) {
+                    Text(
+                        text = if (activeSource.isFallbackActive) {
+                            "Dự phòng: ${activeSource.provider.displayName}"
+                        } else {
+                            activeSource.provider.displayName
+                        },
+                        style = MaterialTheme.typography.labelSmall,
+                        fontWeight = FontWeight.SemiBold,
+                        color = if (activeSource.isFallbackActive) BusMovieColors.AccentGold else BusMovieColors.BrandCyan,
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp)
+                    )
+                }
+                Surface(
+                    shape = CircleShape,
+                    color = BusMovieColors.SurfaceElevated,
+                    border = BorderStroke(1.dp, BusMovieColors.Outline)
+                ) {
+                    IconButton(
+                        onClick = { viewModel.refresh() },
+                        modifier = Modifier.size(38.dp)
+                    ) {
+                        Icon(
+                            Icons.Default.Refresh,
+                            contentDescription = "Làm mới",
+                            tint = BusMovieColors.TextPrimary,
+                            modifier = Modifier.size(20.dp)
+                        )
+                    }
                 }
             }
         }

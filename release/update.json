@@ -1,0 +1,9 @@
+{
+    "versionCode":  1,
+    "versionName":  "1.0.0",
+    "apkUrl":  "https://github.com/Pink1298/bus-movie/releases/download/v1.0.0/BusMovie-v1.0.0-release.apk",
+    "sha256":  "6b62c958207ac061ec131c65b1ef5c7db23c75c32303719ec5cf4fabd70bf9f1",
+    "fileSizeBytes":  3352918,
+    "mandatory":  false,
+    "releaseNotes":  "- Bổ sung nguồn phim dự phòng KKPhim (tự động chuyển nguồn khi VSMOV lỗi)\n- Sửa lỗi phụ đề WebVTT dấu phẩy, tùy chỉnh phụ đề (cỡ chữ, màu chữ, nền, viền, vị trí dọc)\n- Tích hợp tự kiểm tra, tải và cài đặt cập nhật ngay trong ứng dụng (In-App Updater)"
+}

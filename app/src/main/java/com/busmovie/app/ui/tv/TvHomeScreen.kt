@@ -50,6 +50,7 @@ import androidx.tv.material3.Surface
 import androidx.tv.material3.SurfaceDefaults
 import androidx.tv.material3.Text
 import coil.compose.AsyncImage
+import com.busmovie.app.core.model.ActiveSourceInfo
 import com.busmovie.app.core.model.MovieSummary
 import com.busmovie.app.core.model.WatchProgress
 import com.busmovie.app.ui.common.formatDurationMs
@@ -68,6 +69,7 @@ fun TvHomeScreen(
     val state by viewModel.uiState.collectAsState()
     val continueWatching by viewModel.continueWatching.collectAsState()
     val favorites by viewModel.favorites.collectAsState()
+    val activeSource by viewModel.activeSource.collectAsState()
 
     val firstPosterRequester = remember { FocusRequester() }
     val heroFocusRequester = remember { FocusRequester() }
@@ -154,6 +156,7 @@ fun TvHomeScreen(
             item {
                 TvHeroCard(
                     movie = heroMovie,
+                    activeSource = activeSource,
                     primaryButtonRequester = heroFocusRequester,
                     onClick = { onMovieClick(heroMovie.slug) },
                     onRefresh = { viewModel.refresh() }
@@ -365,6 +368,7 @@ private fun TvSectionHeader(title: String) {
 @Composable
 private fun TvHeroCard(
     movie: MovieSummary,
+    activeSource: ActiveSourceInfo,
     primaryButtonRequester: FocusRequester,
     onClick: () -> Unit,
     onRefresh: () -> Unit
@@ -405,6 +409,16 @@ private fun TvHeroCard(
                         fontSize = 12.sp,
                         fontWeight = FontWeight.Bold,
                         color = BusMovieColors.BrandCyan
+                    )
+                    Text(
+                        text = if (activeSource.isFallbackActive) {
+                            "· Dự phòng: ${activeSource.provider.displayName}"
+                        } else {
+                            "· Nguồn: ${activeSource.provider.displayName}"
+                        },
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = if (activeSource.isFallbackActive) BusMovieColors.AccentGold else BusMovieColors.TextSecondary
                     )
                     movie.year?.let {
                         Text(text = "· $it", fontSize = 13.sp, color = BusMovieColors.TextSecondary)

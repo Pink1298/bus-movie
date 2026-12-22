@@ -13,6 +13,21 @@ import kotlinx.coroutines.flow.map
 
 private val Context.userPrefsDataStore: DataStore<Preferences> by preferencesDataStore(name = "busmovie_settings")
 
+enum class MovieSourceMode(
+    val key: String,
+    val label: String
+) {
+    AUTO_VSMOV("auto", "Tự động (VSMOV → KKPhim)"),
+    PREFER_KKPHIM("kkphim", "Ưu tiên KKPhim (dự phòng VSMOV)"),
+    VSMOV_ONLY("vsmov_only", "Chỉ VSMOV"),
+    KKPHIM_ONLY("kkphim_only", "Chỉ KKPhim");
+
+    companion object {
+        fun fromKey(key: String?): MovieSourceMode =
+            entries.firstOrNull { it.key == key } ?: AUTO_VSMOV
+    }
+}
+
 enum class QualityCapMode(
     val key: String,
     val label: String,
@@ -21,7 +36,8 @@ enum class QualityCapMode(
 ) {
     AUTO_BEST("auto", "Tự động (Tối đa theo thiết bị)", Int.MAX_VALUE, Int.MAX_VALUE),
     CAP_1080P("1080p", "Cân bằng (Tối đa 1080p)", 1920, 1080),
-    DATA_SAVER_720P("720p", "Tiết kiệm mạng (Tối đa 720p)", 1280, 720);
+    DATA_SAVER_720P("720p", "Tiết kiệm mạng (Tối đa 720p)", 1280, 720),
+    DATA_SAVER_480P("480p", "Mạng yếu (Tối đa 480p)", 854, 480);
 
     companion object {
         fun fromKey(key: String?): QualityCapMode =
@@ -45,6 +61,95 @@ enum class IntroSkipPreset(
     }
 }
 
+enum class SubtitleTextSize(
+    val key: String,
+    val label: String,
+    val scale: Float
+) {
+    SMALL("small", "Nhỏ", 0.75f),
+    MEDIUM("medium", "Vừa", 1.0f),
+    LARGE("large", "Lớn", 1.25f),
+    EXTRA_LARGE("xlarge", "Rất lớn", 1.50f);
+
+    companion object {
+        fun fromKey(key: String?): SubtitleTextSize =
+            entries.firstOrNull { it.key == key } ?: MEDIUM
+    }
+}
+
+enum class SubtitleTextColor(
+    val key: String,
+    val label: String,
+    val argb: Int
+) {
+    WHITE("white", "Trắng", 0xFFFFFFFF.toInt()),
+    YELLOW("yellow", "Vàng", 0xFFFFEB3B.toInt()),
+    CYAN("cyan", "Xanh ngọc", 0xFF4DD0E1.toInt()),
+    GREEN("green", "Xanh lá", 0xFF81C784.toInt());
+
+    companion object {
+        fun fromKey(key: String?): SubtitleTextColor =
+            entries.firstOrNull { it.key == key } ?: WHITE
+    }
+}
+
+enum class SubtitleBackgroundOpacity(
+    val key: String,
+    val label: String,
+    val argb: Int
+) {
+    NONE("none", "Không nền", 0x00000000),
+    LIGHT("light", "Mờ nhẹ", 0x73000000),
+    DARK("dark", "Tối (75%)", 0xBF000000.toInt()),
+    SOLID("solid", "Đen đặc", 0xFF000000.toInt());
+
+    companion object {
+        fun fromKey(key: String?): SubtitleBackgroundOpacity =
+            entries.firstOrNull { it.key == key } ?: DARK
+    }
+}
+
+enum class SubtitleEdgeStyle(
+    val key: String,
+    val label: String
+) {
+    DROP_SHADOW("shadow", "Đổ bóng"),
+    OUTLINE("outline", "Viền đen"),
+    NONE("none", "Không viền");
+
+    companion object {
+        fun fromKey(key: String?): SubtitleEdgeStyle =
+            entries.firstOrNull { it.key == key } ?: DROP_SHADOW
+    }
+}
+
+enum class SubtitleVerticalPosition(
+    val key: String,
+    val label: String,
+    val bottomPaddingFraction: Float
+) {
+    LOW("low", "Thấp", 0.03f),
+    MEDIUM("medium", "Vừa", 0.09f),
+    HIGH("high", "Cao", 0.16f),
+    VERY_HIGH("very_high", "Rất cao", 0.24f);
+
+    fun computeBottomPaddingPx(viewportHeightPx: Int): Int =
+        if (viewportHeightPx <= 0) 0 else (viewportHeightPx * bottomPaddingFraction).toInt().coerceAtLeast(0)
+
+    companion object {
+        fun fromKey(key: String?): SubtitleVerticalPosition =
+            entries.firstOrNull { it.key == key } ?: MEDIUM
+    }
+}
+
+data class SubtitleStylePreferences(
+    val textSize: SubtitleTextSize = SubtitleTextSize.MEDIUM,
+    val textColor: SubtitleTextColor = SubtitleTextColor.WHITE,
+    val backgroundOpacity: SubtitleBackgroundOpacity = SubtitleBackgroundOpacity.DARK,
+    val edgeStyle: SubtitleEdgeStyle = SubtitleEdgeStyle.DROP_SHADOW,
+    val verticalPosition: SubtitleVerticalPosition = SubtitleVerticalPosition.MEDIUM
+)
+
 data class UserPreferences(
     val forceTvUi: Boolean = false,
     val lowRamBufferMode: Boolean = false,
@@ -53,7 +158,10 @@ data class UserPreferences(
     val qualityCapMode: QualityCapMode = QualityCapMode.AUTO_BEST,
     val limitCellularTo720p: Boolean = true,
     val introSkipSeconds: Int = 65,
-    val autoSkipIntro: Boolean = false
+    val autoSkipIntro: Boolean = false,
+    val subtitleStyle: SubtitleStylePreferences = SubtitleStylePreferences(),
+    val movieSourceMode: MovieSourceMode = MovieSourceMode.AUTO_VSMOV,
+    val dismissedUpdateVersionCode: Int = 0
 )
 
 class UserPreferencesRepository(private val context: Context) {
@@ -66,6 +174,13 @@ class UserPreferencesRepository(private val context: Context) {
         val LIMIT_CELLULAR_720P = booleanPreferencesKey("limit_cellular_720p")
         val INTRO_SKIP_SECONDS = intPreferencesKey("intro_skip_seconds")
         val AUTO_SKIP_INTRO = booleanPreferencesKey("auto_skip_intro")
+        val SUBTITLE_TEXT_SIZE = stringPreferencesKey("subtitle_text_size")
+        val SUBTITLE_TEXT_COLOR = stringPreferencesKey("subtitle_text_color")
+        val SUBTITLE_BG_OPACITY = stringPreferencesKey("subtitle_bg_opacity")
+        val SUBTITLE_EDGE_STYLE = stringPreferencesKey("subtitle_edge_style")
+        val SUBTITLE_VERTICAL_POS = stringPreferencesKey("subtitle_vertical_pos")
+        val MOVIE_SOURCE_MODE = stringPreferencesKey("movie_source_mode")
+        val DISMISSED_UPDATE_VERSION_CODE = intPreferencesKey("dismissed_update_version_code")
     }
 
     val preferences: Flow<UserPreferences> = context.userPrefsDataStore.data.map { prefs ->
@@ -77,7 +192,16 @@ class UserPreferencesRepository(private val context: Context) {
             qualityCapMode = QualityCapMode.fromKey(prefs[Keys.QUALITY_CAP_MODE]),
             limitCellularTo720p = prefs[Keys.LIMIT_CELLULAR_720P] ?: true,
             introSkipSeconds = prefs[Keys.INTRO_SKIP_SECONDS] ?: 65,
-            autoSkipIntro = prefs[Keys.AUTO_SKIP_INTRO] ?: false
+            autoSkipIntro = prefs[Keys.AUTO_SKIP_INTRO] ?: false,
+            subtitleStyle = SubtitleStylePreferences(
+                textSize = SubtitleTextSize.fromKey(prefs[Keys.SUBTITLE_TEXT_SIZE]),
+                textColor = SubtitleTextColor.fromKey(prefs[Keys.SUBTITLE_TEXT_COLOR]),
+                backgroundOpacity = SubtitleBackgroundOpacity.fromKey(prefs[Keys.SUBTITLE_BG_OPACITY]),
+                edgeStyle = SubtitleEdgeStyle.fromKey(prefs[Keys.SUBTITLE_EDGE_STYLE]),
+                verticalPosition = SubtitleVerticalPosition.fromKey(prefs[Keys.SUBTITLE_VERTICAL_POS])
+            ),
+            movieSourceMode = MovieSourceMode.fromKey(prefs[Keys.MOVIE_SOURCE_MODE]),
+            dismissedUpdateVersionCode = prefs[Keys.DISMISSED_UPDATE_VERSION_CODE] ?: 0
         )
     }
 
@@ -111,5 +235,44 @@ class UserPreferencesRepository(private val context: Context) {
 
     suspend fun setAutoSkipIntro(enabled: Boolean) {
         context.userPrefsDataStore.edit { it[Keys.AUTO_SKIP_INTRO] = enabled }
+    }
+
+    suspend fun setSubtitleTextSize(size: SubtitleTextSize) {
+        context.userPrefsDataStore.edit { it[Keys.SUBTITLE_TEXT_SIZE] = size.key }
+    }
+
+    suspend fun setSubtitleTextColor(color: SubtitleTextColor) {
+        context.userPrefsDataStore.edit { it[Keys.SUBTITLE_TEXT_COLOR] = color.key }
+    }
+
+    suspend fun setSubtitleBackgroundOpacity(opacity: SubtitleBackgroundOpacity) {
+        context.userPrefsDataStore.edit { it[Keys.SUBTITLE_BG_OPACITY] = opacity.key }
+    }
+
+    suspend fun setSubtitleEdgeStyle(edgeStyle: SubtitleEdgeStyle) {
+        context.userPrefsDataStore.edit { it[Keys.SUBTITLE_EDGE_STYLE] = edgeStyle.key }
+    }
+
+    suspend fun setSubtitleVerticalPosition(position: SubtitleVerticalPosition) {
+        context.userPrefsDataStore.edit { it[Keys.SUBTITLE_VERTICAL_POS] = position.key }
+    }
+
+    suspend fun setMovieSourceMode(mode: MovieSourceMode) {
+        context.userPrefsDataStore.edit { it[Keys.MOVIE_SOURCE_MODE] = mode.key }
+    }
+
+    suspend fun setDismissedUpdateVersionCode(versionCode: Int) {
+        context.userPrefsDataStore.edit { it[Keys.DISMISSED_UPDATE_VERSION_CODE] = versionCode.coerceAtLeast(0) }
+    }
+
+    suspend fun resetSubtitleStyle() {
+        val defaults = SubtitleStylePreferences()
+        context.userPrefsDataStore.edit {
+            it[Keys.SUBTITLE_TEXT_SIZE] = defaults.textSize.key
+            it[Keys.SUBTITLE_TEXT_COLOR] = defaults.textColor.key
+            it[Keys.SUBTITLE_BG_OPACITY] = defaults.backgroundOpacity.key
+            it[Keys.SUBTITLE_EDGE_STYLE] = defaults.edgeStyle.key
+            it[Keys.SUBTITLE_VERTICAL_POS] = defaults.verticalPosition.key
+        }
     }
 }

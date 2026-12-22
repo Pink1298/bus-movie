@@ -5,7 +5,8 @@ app/build/
 local.properties
 keystore.properties
 signing/
-release/
+release/*
+!release/update.json
 *.jks
 *.keystore
 .idea/

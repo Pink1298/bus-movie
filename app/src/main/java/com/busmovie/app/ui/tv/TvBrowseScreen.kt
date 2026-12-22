@@ -131,10 +131,7 @@ fun TvBrowseScreen(
 
         LazyRow(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
             items(CatalogListKind.entries) { kind ->
-                val selected = state.filter.categorySlug == null &&
-                    state.filter.countrySlug == null &&
-                    state.filter.keyword.isBlank() &&
-                    state.filter.listKind == kind
+                val selected = state.filter.listKind == kind
                 TvActionButton(kind.displayName, selected = selected) {
                     viewModel.selectListKind(kind)
                 }
@@ -159,10 +156,35 @@ fun TvBrowseScreen(
                     activePicker = TvPickerKind.YEAR
                 }
             }
-            item {
-                TvActionButton("Đặt lại", selected = false) {
-                    viewModel.clearFilters()
+            if (state.filter.hasActiveCriteria) {
+                item {
+                    TvActionButton("Đặt lại", selected = false) {
+                        viewModel.clearFilters()
+                    }
                 }
+            }
+        }
+
+        if (state.filter.hasActiveCriteria) {
+            val activeParts = buildList {
+                if (state.filter.listKind != CatalogListKind.NEW_UPDATES) add(state.filter.listKind.displayName)
+                state.categories.firstOrNull { it.slug == state.filter.categorySlug }?.name?.let { add(it) }
+                state.countries.firstOrNull { it.slug == state.filter.countrySlug }?.name?.let { add(it) }
+                state.filter.year?.let { add("Năm $it") }
+                state.filter.keyword.trim().takeIf { it.isNotEmpty() }?.let { add("\"$it\"") }
+            }
+            val countSuffix = if (!state.isLoading && state.errorMessage == null) {
+                " · ${state.pagination.totalItems} phim"
+            } else {
+                ""
+            }
+            if (activeParts.isNotEmpty()) {
+                Spacer(Modifier.height(8.dp))
+                Text(
+                    text = "Đang lọc: ${activeParts.joinToString(" · ")}$countSuffix",
+                    fontSize = 14.sp,
+                    color = BusMovieColors.BrandCyan
+                )
             }
         }
 
@@ -248,14 +270,15 @@ fun TvBrowseScreen(
     }
 
     activePicker?.let { kind ->
-        val (title, items) = when (kind) {
-            TvPickerKind.CATEGORY -> "Chọn thể loại" to state.categories
-            TvPickerKind.COUNTRY -> "Chọn quốc gia" to state.countries
-            TvPickerKind.YEAR -> "Chọn năm phát hành" to state.years
+        val (title, items, selectedSlug) = when (kind) {
+            TvPickerKind.CATEGORY -> Triple("Chọn thể loại", state.categories, state.filter.categorySlug)
+            TvPickerKind.COUNTRY -> Triple("Chọn quốc gia", state.countries, state.filter.countrySlug)
+            TvPickerKind.YEAR -> Triple("Chọn năm phát hành", state.years, state.filter.year?.toString())
         }
         TvTaxonPickerDialog(
             title = title,
             items = items,
+            selectedSlug = selectedSlug,
             onClear = {
                 when (kind) {
                     TvPickerKind.CATEGORY -> viewModel.selectCategory(null)
@@ -356,6 +379,7 @@ private fun TvDpadKeyboard(
 private fun TvTaxonPickerDialog(
     title: String,
     items: List<TaxonItem>,
+    selectedSlug: String?,
     onClear: () -> Unit,
     onSelect: (TaxonItem) -> Unit,
     onDismiss: () -> Unit
@@ -377,11 +401,12 @@ private fun TvTaxonPickerDialog(
             ) {
                 items(items.size, key = { items[it].slug }) { idx ->
                     val item = items[idx]
+                    val isSelected = selectedSlug != null && item.slug == selectedSlug
                     Surface(
                         onClick = { onSelect(item) },
                         shape = ClickableSurfaceDefaults.shape(RoundedCornerShape(8.dp)),
                         colors = ClickableSurfaceDefaults.colors(
-                            containerColor = BusMovieColors.SurfaceElevated,
+                            containerColor = if (isSelected) BusMovieColors.Primary.copy(alpha = 0.30f) else BusMovieColors.SurfaceElevated,
                             focusedContainerColor = BusMovieColors.Primary
                         ),
                         border = ClickableSurfaceDefaults.border(
@@ -393,8 +418,9 @@ private fun TvTaxonPickerDialog(
                             .tvTapSupport { onSelect(item) }
                     ) {
                         Text(
-                            item.name,
+                            text = if (isSelected) "✓ ${item.name}" else item.name,
                             fontSize = 16.sp,
+                            fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Normal,
                             color = BusMovieColors.TextPrimary,
                             modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp)
                         )

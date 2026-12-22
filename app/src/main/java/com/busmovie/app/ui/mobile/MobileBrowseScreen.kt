@@ -48,6 +48,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.unit.dp
 import com.busmovie.app.core.model.CatalogListKind
@@ -110,10 +111,7 @@ fun MobileBrowseScreen(
             horizontalArrangement = Arrangement.spacedBy(8.dp)
         ) {
             CatalogListKind.entries.forEach { kind ->
-                val selected = state.filter.categorySlug == null &&
-                    state.filter.countrySlug == null &&
-                    state.filter.keyword.isBlank() &&
-                    state.filter.listKind == kind
+                val selected = state.filter.listKind == kind
                 FilterChip(
                     selected = selected,
                     onClick = { viewModel.selectListKind(kind) },
@@ -174,11 +172,7 @@ fun MobileBrowseScreen(
                 )
             )
 
-            if (state.filter.categorySlug != null ||
-                state.filter.countrySlug != null ||
-                state.filter.year != null ||
-                state.filter.keyword.isNotBlank()
-            ) {
+            if (state.filter.hasActiveCriteria) {
                 FilterChip(
                     selected = false,
                     onClick = { viewModel.clearFilters() },
@@ -187,6 +181,29 @@ fun MobileBrowseScreen(
                         containerColor = BusMovieColors.SurfaceElevated,
                         labelColor = BusMovieColors.BrandCyan
                     )
+                )
+            }
+        }
+
+        if (state.filter.hasActiveCriteria) {
+            val activeParts = buildList {
+                if (state.filter.listKind != CatalogListKind.NEW_UPDATES) add(state.filter.listKind.displayName)
+                state.categories.firstOrNull { it.slug == state.filter.categorySlug }?.name?.let { add(it) }
+                state.countries.firstOrNull { it.slug == state.filter.countrySlug }?.name?.let { add(it) }
+                state.filter.year?.let { add("Năm $it") }
+                state.filter.keyword.trim().takeIf { it.isNotEmpty() }?.let { add("\"$it\"") }
+            }
+            val countSuffix = if (!state.isLoading && state.errorMessage == null) {
+                " · ${state.pagination.totalItems} phim"
+            } else {
+                ""
+            }
+            if (activeParts.isNotEmpty()) {
+                Text(
+                    text = "Đang lọc: ${activeParts.joinToString(" · ")}$countSuffix",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = BusMovieColors.BrandCyan,
+                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp)
                 )
             }
         }
@@ -268,14 +285,15 @@ fun MobileBrowseScreen(
     }
 
     activePicker?.let { kind ->
-        val (title, items) = when (kind) {
-            MobilePickerKind.CATEGORY -> "Chọn thể loại" to state.categories
-            MobilePickerKind.COUNTRY -> "Chọn quốc gia" to state.countries
-            MobilePickerKind.YEAR -> "Chọn năm phát hành" to state.years
+        val (title, items, selectedSlug) = when (kind) {
+            MobilePickerKind.CATEGORY -> Triple("Chọn thể loại", state.categories, state.filter.categorySlug)
+            MobilePickerKind.COUNTRY -> Triple("Chọn quốc gia", state.countries, state.filter.countrySlug)
+            MobilePickerKind.YEAR -> Triple("Chọn năm phát hành", state.years, state.filter.year?.toString())
         }
         TaxonPickerDialog(
             title = title,
             items = items,
+            selectedSlug = selectedSlug,
             onClear = {
                 when (kind) {
                     MobilePickerKind.CATEGORY -> viewModel.selectCategory(null)
@@ -301,6 +319,7 @@ fun MobileBrowseScreen(
 private fun TaxonPickerDialog(
     title: String,
     items: List<TaxonItem>,
+    selectedSlug: String?,
     onClear: () -> Unit,
     onSelect: (TaxonItem) -> Unit,
     onDismiss: () -> Unit
@@ -312,9 +331,11 @@ private fun TaxonPickerDialog(
         text = {
             LazyColumn(modifier = Modifier.heightIn(max = 360.dp)) {
                 items(items, key = { it.slug }) { item ->
+                    val isSelected = selectedSlug != null && item.slug == selectedSlug
                     Text(
-                        text = item.name,
-                        color = BusMovieColors.TextPrimary,
+                        text = if (isSelected) "✓ ${item.name}" else item.name,
+                        color = if (isSelected) BusMovieColors.BrandCyan else BusMovieColors.TextPrimary,
+                        fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Normal,
                         style = MaterialTheme.typography.bodyLarge,
                         modifier = Modifier
                             .fillMaxWidth()

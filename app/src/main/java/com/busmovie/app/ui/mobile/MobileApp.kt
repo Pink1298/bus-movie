@@ -27,6 +27,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.busmovie.app.AppContainer
+import com.busmovie.app.core.data.local.UserPreferences
 import com.busmovie.app.core.platform.TvEnvironmentInfo
 import com.busmovie.app.ui.player.PlayerScreen
 import com.busmovie.app.ui.theme.BusMovieColors
@@ -35,8 +36,6 @@ import com.busmovie.app.ui.viewmodel.DetailViewModel
 import com.busmovie.app.ui.viewmodel.HomeViewModel
 import com.busmovie.app.ui.viewmodel.PlayerViewModel
 import com.busmovie.app.ui.viewmodel.SettingsViewModel
-import kotlinx.coroutines.flow.first
-import kotlinx.coroutines.runBlocking
 
 private enum class MobileTab(val label: String, val icon: ImageVector) {
     HOME("Trang chủ", Icons.Default.Home),
@@ -83,6 +82,7 @@ fun MobileApp(
     appContext: android.content.Context,
     container: AppContainer,
     tvEnv: TvEnvironmentInfo,
+    currentPrefs: UserPreferences,
     onPipAllowedChanged: (Boolean) -> Unit,
     onEnterPipRequested: () -> Unit,
     isInPipMode: Boolean
@@ -96,6 +96,8 @@ fun MobileApp(
     val settingsVm: SettingsViewModel = viewModel(
         factory = SettingsViewModel.Factory(
             preferencesRepository = container.preferencesRepository,
+            movieRepository = container.movieRepository,
+            appUpdateManager = container.appUpdateManager,
             capabilities = container.deviceCapabilities,
             tvEnvironment = tvEnv
         )
@@ -104,7 +106,6 @@ fun MobileApp(
     when (val r = currentRoute) {
         is MobileRoute.Player -> {
             val playerVm = remember(r.slug, r.serverIndex, r.episodeIndex, r.resume) {
-                val prefs = runBlocking { container.preferencesRepository.preferences.first() }
                 PlayerViewModel(
                     appContext = appContext,
                     okHttpClient = container.okHttpClient,
@@ -114,7 +115,7 @@ fun MobileApp(
                     initialEpisodeIndex = r.episodeIndex,
                     resumeFromSaved = r.resume,
                     isTvMode = false,
-                    initialPrefs = prefs,
+                    initialPrefs = currentPrefs,
                     movieRepository = container.movieRepository,
                     preferencesRepository = container.preferencesRepository,
                     networkMonitor = container.networkMonitor

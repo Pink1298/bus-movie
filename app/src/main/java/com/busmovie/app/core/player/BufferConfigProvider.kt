@@ -18,12 +18,13 @@ data class BufferProfile(
 object BufferConfigProvider {
     fun profileFor(isLowRamMode: Boolean, isTvMode: Boolean): BufferProfile {
         return if (isLowRamMode) {
-            // Tuned for 1GB-2GB RAM AOSP TV Boxes: lower memory ceiling & faster start.
+            // Tuned for 1GB-2GB RAM AOSP TV Boxes & projectors: keep RAM ceiling at 24MB while
+            // cushioning pre-playback and rebuffer windows against unstable Wi-Fi jitter.
             BufferProfile(
-                minBufferMs = 12_000,
-                maxBufferMs = 24_000,
-                bufferForPlaybackMs = 1_500,
-                bufferForPlaybackAfterRebufferMs = 3_500,
+                minBufferMs = 15_000,
+                maxBufferMs = 30_000,
+                bufferForPlaybackMs = 2_500,
+                bufferForPlaybackAfterRebufferMs = 5_000,
                 targetBufferBytes = 24 * 1024 * 1024
             )
         } else if (isTvMode) {
